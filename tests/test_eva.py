@@ -1,4 +1,4 @@
-"""Unit and integration tests for barebones EVA."""
+"""Unit and integration tests for EVA."""
 
 from __future__ import annotations
 
@@ -8,26 +8,26 @@ import numpy as np
 import pandas as pd
 import pytest
 import selfies as sf
+from rdkit import Chem
 
-from config import CMAConfig, Config, RunConfig
-from EVA import (
+from eva.chemistry import (
+    canonicalize_smiles,
+    circle_metrics,
+    generic_scaffold,
+    morgan_generator,
+)
+from eva.config import CMAConfig, Config, RunConfig
+from eva.oracle import INVALID_OBJECTIVE, MinimolFeaturizer, Oracle, _resolve_device
+from eva.search import run_search
+from eva.solvers import CMAWalker, MultiCMA, NaiveSolver, build_solver
+from eva.tracking import (
     ATTEMPT_COLUMNS,
     CANDIDATE_COLUMNS,
     CURVE_COLUMNS,
     WALKER_COLUMNS,
     CandidateStore,
-    run_search,
 )
-from oracle import (
-    INVALID_OBJECTIVE,
-    MinimolFeaturizer,
-    Oracle,
-    canonicalize_smiles,
-    circle_metrics,
-    generic_scaffold,
-)
-from solvers import CMAWalker, MultiCMA, NaiveSolver, build_solver
-from vae import _selfies_to_canonical
+from eva.vae import selfies_to_canonical
 
 
 class _LengthFeaturizer:
@@ -38,17 +38,20 @@ class _LengthFeaturizer:
 def test_config_loads_repo_toml() -> None:
     cfg = Config.from_toml("config.toml")
     assert cfg.cma.n_populations == 5
-    assert cfg.cma.popsize == 40
+    assert cfg.cma.popsize == 18
+    assert cfg.cma.sigma0 == 0.30
     assert cfg.cma.init_std == 0.0
     assert cfg.cma.batch_size == cfg.cma.n_populations * cfg.cma.popsize
-    assert cfg.cma.stagnation_steps == 50
-    assert cfg.cma.ipop_factor == 2.0
-    assert cfg.cma.max_popsize == 80
+    assert cfg.cma.stagnation_steps == 30
+    assert cfg.cma.stagnation_tol == 0.01
     assert cfg.cma.resample_duplicates == 2
-    assert cfg.cma.soft_restart is True
-    assert cfg.cma.sigma_restart == 0.8
-    assert cfg.cma.opts == {"CMA_diagonal": 100}
-    assert cfg.models.pca_path == "data/pca_prior.joblib"
+    assert cfg.cma.max_norm == 11.5
+    assert cfg.cma.norm_penalty_alpha == 0.05
+    assert cfg.cma.init_pool_path == "data/chembl_init_pool.npy"
+    assert cfg.cma.screen_budget == 15_000
+    assert cfg.cma.screen_min_dist == 5.0
+    assert cfg.cma.opts == {"CMA_diagonal_decoding": 1, "minstd": 0.22}
+    assert cfg.models.pca_path == "data/pca_chembl.joblib"
     assert cfg.run.solver == "pycma"
     assert cfg.run.oracle_budget == 100_000
     assert cfg.run.save_all is False
@@ -57,27 +60,32 @@ def test_config_loads_repo_toml() -> None:
 def test_config_opts_and_validation(tmp_path) -> None:
     p = tmp_path / "exp.toml"
     p.write_text(
-        "[cma]\npopsize = 20\nstagnation_steps = 50\nipop_factor = 2.0\nmax_popsize = 80\nresample_duplicates = 2\n"
-        "[cma.opts]\nCMA_diagonal = true\nminstd = 0.2\n"
+        "[cma]\npopsize = 20\nstagnation_steps = 50\nresample_duplicates = 2\n"
+        "[cma.opts]\nCMA_diagonal_decoding = 1\nminstd = 0.22\n"
         "[run]\noracle_budget = 500\n"
     )
     cfg = Config.from_toml(p)
     assert cfg.cma.stagnation_steps == 50
-    assert cfg.cma.ipop_factor == 2.0
-    assert cfg.cma.max_popsize == 80
     assert cfg.cma.resample_duplicates == 2
-    assert cfg.cma.opts == {"CMA_diagonal": True, "minstd": 0.2}
+    assert cfg.cma.opts == {"CMA_diagonal_decoding": 1, "minstd": 0.22}
 
     with pytest.raises(ValueError, match="stagnation_steps"):
         CMAConfig(stagnation_steps=-1)
-    with pytest.raises(ValueError, match="ipop_factor"):
-        CMAConfig(ipop_factor=0.5)
-    with pytest.raises(ValueError, match="max_popsize"):
-        CMAConfig(popsize=20, max_popsize=10)
+    with pytest.raises(ValueError, match="stagnation_tol"):
+        CMAConfig(stagnation_tol=-0.1)
     with pytest.raises(ValueError, match="resample_duplicates"):
         CMAConfig(resample_duplicates=-1)
-    with pytest.raises(ValueError, match="sigma_restart"):
-        CMAConfig(sigma_restart=0.0)
+    with pytest.raises(ValueError, match="max_norm"):
+        CMAConfig(max_norm=-1.0)
+    with pytest.raises(ValueError, match="norm_penalty_alpha"):
+        CMAConfig(norm_penalty_alpha=-0.1)
+    with pytest.raises(ValueError, match="init_pool_path"):
+        CMAConfig(screen_budget=10, init_pool_path="")
+    with pytest.raises(ValueError, match="CMA_mirrors"):
+        CMAConfig(resample_duplicates=2, opts={"CMA_mirrors": True})
+    # Explicitly allowed when resample_duplicates == 0 or CMA_mirrormethod == 0
+    CMAConfig(resample_duplicates=0, opts={"CMA_mirrors": True})
+    CMAConfig(resample_duplicates=2, opts={"CMA_mirrors": True, "CMA_mirrormethod": 0})
     with pytest.raises(ValueError, match="solver"):
         RunConfig(solver="grid")
     with pytest.raises(ValueError, match="oracle_budget"):
@@ -85,10 +93,12 @@ def test_config_opts_and_validation(tmp_path) -> None:
 
 
 def test_selfies_to_canonical_and_token_limit() -> None:
-    assert _selfies_to_canonical(sf.encoder("OCC")) == "CCO"
-    assert _selfies_to_canonical("") is None
-    assert _selfies_to_canonical("[C]" * 205) is None
+    assert selfies_to_canonical(sf.encoder("OCC")) == "CCO"
+    assert selfies_to_canonical("") is None
+    assert selfies_to_canonical("[C]" * 205) is None
+    assert selfies_to_canonical("[CH3]") is None
     assert canonicalize_smiles("C(O)C") == "CCO"
+    assert canonicalize_smiles("[CH2]C") is None
     assert canonicalize_smiles("not-a-smiles") is None
 
 
@@ -102,40 +112,48 @@ def test_generic_scaffold() -> None:
     assert generic_scaffold(hypervalent) not in ("invalid", "acyclic", "")
 
 
-def test_circle_metrics_and_diverse_auc() -> None:
-    assert circle_metrics([], oracle_budget=100).n_circles == 0
-    assert circle_metrics([], oracle_budget=0).diverse_auc_top_k == 0.0
+def test_circle_metrics_and_novelty_filtering() -> None:
+    assert circle_metrics([], oracle_budget=100).novel_circles == 0
+    assert circle_metrics([], oracle_budget=0).n_circles_max == 0
 
-    # Close diaryl-urea analogs collapse to 1 circle anchored on best p_active (0.95)
+    # Close diaryl-urea analogs collapse to 1 circle
     analogs = [
         ("O=C(Nc1ccc(Cl)cc1)Nc1ccc(Cl)cc1", 0.70, 10),
         ("O=C(Nc1ccc(Cl)c(Cl)c1)Nc1ccc(Cl)cc1", 0.95, 20),
         ("Cc1ccc(NC(=O)Nc2ccc(Cl)cc2)cc1Cl", 0.85, 30),
     ]
-    m_clones = circle_metrics(analogs, oracle_budget=100, top_k=2)
+    m_clones = circle_metrics(analogs, oracle_budget=100)
     assert m_clones.n_circles == 1
-    assert np.isclose(m_clones.diverse_top_k, 0.95 / 2)
+    assert m_clones.n_circles_max == 1
+    assert m_clones.novel_circles == 1
+    assert m_clones.novel_circles_08 == 1
 
-    # Unrelated chemotypes form distinct circles; earlier discovery yields higher AUC
-    early = [
+    # Unrelated chemotypes form distinct circles; hits beyond budget are excluded
+    diverse = [
         ("O=C(Nc1ccc(Cl)cc1)Nc1ccc(Cl)cc1", 0.90, 5),
         ("CCCCCCCCCCCCO", 0.80, 10),
-        ("C1CCN(C2CCNCC2)CC1", 0.70, 15),  # > budget if budget=12
+        ("C1CCN(C2CCNCC2)CC1", 0.70, 15),
     ]
-    late = [
-        ("O=C(Nc1ccc(Cl)cc1)Nc1ccc(Cl)cc1", 0.90, 85),
-        ("CCCCCCCCCCCCO", 0.80, 90),
-    ]
-    m_early = circle_metrics(early[:2], oracle_budget=100, top_k=2)
-    m_late = circle_metrics(late, oracle_budget=100, top_k=2)
-    assert m_early.n_circles == 2
-    assert np.isclose(m_early.diverse_top_k, 0.85)
-    assert np.isclose(m_late.diverse_top_k, 0.85)
-    assert m_early.diverse_auc_top_k > m_late.diverse_auc_top_k
+    m_all = circle_metrics(diverse, oracle_budget=100)
+    assert m_all.n_circles == 3
+    assert m_all.n_circles_max == 3
+    assert m_all.novel_circles == 3
+    assert m_all.novel_circles_08 == 2
 
-    # Hits strictly beyond oracle_budget are excluded
-    m_cut = circle_metrics(early, oracle_budget=12, top_k=2)
+    m_cut = circle_metrics(diverse, oracle_budget=12)
     assert m_cut.n_circles == 2
+    assert m_cut.novel_circles == 2
+
+    # Training-active novelty filter excludes close analogs (Tc > 0.65) from novel_circles
+    gen = morgan_generator()
+    train_fps = [
+        gen.GetFingerprint(Chem.MolFromSmiles("O=C(Nc1ccc(Cl)cc1)Nc1ccc(Cl)cc1"))
+    ]
+    m_nov = circle_metrics(diverse, oracle_budget=100, train_fps=train_fps)
+    assert m_nov.n_circles_max == 3  # unfiltered reference keeps all 3
+    assert m_nov.novel_circles == 2  # diaryl-urea excluded as training clone
+    assert m_nov.novel_circles_08 == 1  # only CCCCCCCCCCCCO is novel & P>=0.8
+    assert m_nov.n_novel_hits == 2
 
 
 def test_minimol_featurizer() -> None:
@@ -147,7 +165,7 @@ def test_minimol_featurizer() -> None:
     assert out.dtype == np.float32
     assert np.isfinite(out).all()
 
-    # Fallback path when a degenerate SMILES fails datamol/RemoveHs(NoneType)
+    # Fallback path when a degenerate SMILES fails graph construction
     mixed = feat.transform(["CCO", "not-a-valid-smiles", "c1ccccc1"])
     assert mixed.shape == (3, 512)
     assert np.allclose(mixed[0], out[0], atol=1e-5)
@@ -192,7 +210,7 @@ def test_oracle_deduplication_and_accounting() -> None:
     assert b1.n_oracle_calls == 2
     assert b1.oracle_mask.tolist() == [True, False, False, True]
     assert b1.objectives[0] > 0.0
-    assert b1.objectives[1] == INVALID_OBJECTIVE
+    assert np.isclose(b1.objectives[1], b1.objectives[0])
     assert b1.objectives[2] == INVALID_OBJECTIVE
     assert b1.objectives[3] > b1.objectives[0]
 
@@ -201,7 +219,25 @@ def test_oracle_deduplication_and_accounting() -> None:
     assert b2.n_oracle_calls == 0
     assert b2.n_duplicates == 1
     assert b2.oracle_mask.tolist() == [False]
-    assert b2.objectives[0] == INVALID_OBJECTIVE
+    assert np.isclose(b2.objectives[0], b1.objectives[0])
+
+    # fresh_copy shares model/featurizer with isolated seen/score caches
+    fresh = oracle.fresh_copy()
+    assert not fresh.seen
+    b3 = fresh.score(["CCO"])
+    assert b3.n_oracle_calls == 1
+    assert calls[0] == 2
+
+
+def test_resolve_device_cpu_fallback(monkeypatch) -> None:
+    import torch
+
+    assert _resolve_device("cpu") == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert _resolve_device("cuda") == "cpu"
+    assert _resolve_device("cuda:0") == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert _resolve_device("cuda:0") == "cuda:0"
 
 
 def test_cma_walker_and_solvers() -> None:
@@ -230,90 +266,59 @@ def test_cma_walker_and_solvers() -> None:
     assert [ws.walker_id for ws in wstates] == [0, 1, 2]
     assert all(ws.steps == 1 and ws.steps_since_restart == 1 for ws in wstates)
 
-    # Verify restart counter and steps_since_restart reset when pycma stop() fires
-    wr = CMAWalker(
-        0, 4, CMAConfig(popsize=6, opts={"maxiter": 1}), init_seed=3, es_seed=4
-    )
-    zr = wr.ask()
-    assert wr.tell(zr, np.zeros(6)) is True
-    assert wr.state().restarts == 1
-    assert wr.state().steps == 1
-    assert wr.state().steps_since_restart == 0
-
-    # Verify explicit stagnation_steps restart and improvement reset
-    ws = CMAWalker(
-        0,
-        4,
-        CMAConfig(
-            popsize=6,
-            init_std=0.0,
-            stagnation_steps=3,
-            soft_restart=True,
-            sigma_restart=0.8,
-        ),
-        init_seed=5,
-        es_seed=6,
-    )
-    non_imp = np.linspace(0.05, 0.15, 6)
-    assert ws.tell(ws.ask(), np.linspace(0.05, 0.20, 6)) is False
-    assert ws.tell(ws.ask(), non_imp) is False  # stagnant 1
-    assert ws.tell(ws.ask(), non_imp) is False  # stagnant 2
-    assert ws.tell(ws.ask(), np.linspace(0.05, 0.40, 6)) is False  # reset!
-    assert ws.tell(ws.ask(), non_imp) is False  # stagnant 1
-    assert ws.tell(ws.ask(), non_imp) is False  # stagnant 2
-    assert ws.tell(ws.ask(), non_imp) is True  # stagnant 3 -> restart!
-    assert ws.state().restarts == 1
-    assert ws.state().steps_since_restart == 0
-    # Best was 0.40 (< 0.5) -> hard restart to 0
-    assert ws.state().mean_norm == 0.0
-
-    # New cycle with active hits (>= 0.5) triggers soft restart at z_best with expanded sigma
-    z_act = ws.ask()
-    assert ws.tell(z_act, np.linspace(0.05, 0.70, 6)) is False
-    assert ws.tell(ws.ask(), non_imp) is False  # stagnant 1
-    assert ws.tell(ws.ask(), non_imp) is False  # stagnant 2
-    assert ws.tell(ws.ask(), non_imp) is True  # stagnant 3 -> soft restart!
-    assert ws.state().restarts == 2
-    assert ws.state().steps_since_restart == 0
-    assert ws.state().sigma == 0.8
-    assert np.allclose(ws.mean, z_act[-1])
-
-    # Verify IPOP doubling and max_popsize cap across heterogeneous MultiCMA walkers
-    mc_ipop = MultiCMA(
-        dim=4,
-        cfg=CMAConfig(
-            n_populations=2,
-            popsize=6,
-            init_std=0.0,
-            stagnation_steps=1,
-            ipop_factor=2.0,
-            max_popsize=18,
-        ),
-        seed=99,
-    )
-    z0, wid0 = mc_ipop.ask()
-    assert z0.shape == (12, 4)
-    # Walker 0 improves (stays at popsize=6); walker 1 stagnates -> restarts at 12
-    obj0 = np.concatenate([np.linspace(0.1, 0.5, 6), np.full(6, INVALID_OBJECTIVE)])
-    mc_ipop.tell(z0, obj0)
-    assert [w.popsize for w in mc_ipop.walkers] == [6, 12]
-    z1, wid1 = mc_ipop.ask()
-    assert z1.shape == (18, 4)
-    assert wid1.tolist() == [0] * 6 + [1] * 12
-    # Both stagnate -> walker 0 doubles 6->12; walker 1 caps 12*2 -> 18
-    mc_ipop.tell(z1, np.full(18, INVALID_OBJECTIVE))
-    assert [w.popsize for w in mc_ipop.walkers] == [12, 18]
-    assert [ws.popsize for ws in mc_ipop.walker_states()] == [12, 18]
-
     # Verify resample_batch updates requested indices and preserves others
-    z2, _ = mc_ipop.ask()
+    z2, _ = mc.ask()
     z2_orig = z2.copy()
-    mc_ipop.resample_batch(z2, [2, 14])
+    mc.resample_batch(z2, [2, 14])
     assert not np.allclose(z2[2], z2_orig[2])
     assert not np.allclose(z2[14], z2_orig[14])
     assert np.allclose(z2[0], z2_orig[0])
     assert np.allclose(z2[1], z2_orig[1])
     assert np.allclose(z2[3], z2_orig[3])
+
+    # Verify restart counter and steps_since_restart reset when pycma stop() fires
+    wr = CMAWalker(
+        0, 4, CMAConfig(popsize=6, opts={"maxiter": 1}), init_seed=3, es_seed=4
+    )
+    wr.tell(wr.ask(), np.zeros(6))
+    assert wr.state().restarts == 1
+    assert wr.state().steps == 1
+    assert wr.state().steps_since_restart == 0
+
+    # Verify stagnation_steps restart with init_std=0.0 and init_std=1.0
+    ws = CMAWalker(
+        0,
+        4,
+        CMAConfig(popsize=6, init_std=0.0, stagnation_steps=3),
+        init_seed=5,
+        es_seed=6,
+    )
+    non_imp = np.linspace(0.05, 0.15, 6)
+    ws.tell(ws.ask(), np.linspace(0.05, 0.20, 6))
+    ws.tell(ws.ask(), non_imp)
+    ws.tell(ws.ask(), non_imp)
+    ws.tell(ws.ask(), np.linspace(0.05, 0.40, 6))  # reset
+    ws.tell(ws.ask(), non_imp)
+    ws.tell(ws.ask(), non_imp)
+    ws.tell(ws.ask(), non_imp)  # restart
+    assert ws.state().restarts == 1
+    assert ws.state().steps_since_restart == 0
+    assert ws.state().mean_norm == 0.0
+
+    wp = CMAWalker(
+        0,
+        8,
+        CMAConfig(popsize=6, init_std=1.0, stagnation_steps=2),
+        init_seed=11,
+        es_seed=12,
+    )
+    m0 = wp.mean.copy()
+    assert np.linalg.norm(m0) > 0.0
+    wp.tell(wp.ask(), np.linspace(0.1, 0.3, 6))
+    wp.tell(wp.ask(), non_imp)
+    wp.tell(wp.ask(), non_imp)
+    assert wp.state().restarts == 1
+    assert not np.allclose(wp.mean, m0)
 
     # Verify [cma.opts] bounds keep proposals and mean strictly inside box
     wb = CMAWalker(
@@ -378,7 +383,7 @@ def test_candidate_store_and_run_search(tmp_path) -> None:
         show_progress=False,
     )
     assert summary["stopped_on"] == "oracle_budget"
-    assert summary["oracle_calls"] >= 14
+    assert summary["oracle_calls"] == 14
     assert not (out_off / "all_evaluations.csv").exists()
     assert isinstance(store, CandidateStore)
 
@@ -400,9 +405,11 @@ def test_candidate_store_and_run_search(tmp_path) -> None:
         assert np.isclose(walkers["hit_share_06"].max(), summary["top_walker_share_06"])
     saved = json.loads((out_off / "summary.json").read_text())
     assert saved["oracle_calls"] == summary["oracle_calls"]
+    assert "novel_circles_06" in saved
+    assert "novel_circles_08" in saved
+    assert "n_novel_hits_06" in saved
     assert "n_circles_06" in saved
-    assert "diverse_top10_06" in saved
-    assert 0.0 <= saved["diverse_auc_top10_06"] <= 1.0
+    assert "n_circles_max_06" in saved
 
     # Verify save_all=True writes all_evaluations.csv and naive writes empty walkers.csv
     out_all = tmp_path / "run_all"
@@ -431,3 +438,162 @@ def test_candidate_store_and_run_search(tmp_path) -> None:
     assert list(naive_walkers.columns) == WALKER_COLUMNS
     assert len(naive_walkers) == 0
     assert s2["n_walkers"] == 0
+
+
+def test_l2_sphere_max_norm_and_penalization() -> None:
+    max_norm = 3.0
+    cfg = CMAConfig(
+        n_populations=2,
+        popsize=6,
+        sigma0=2.0,
+        init_std=5.0,
+        max_norm=max_norm,
+        norm_penalty_alpha=0.1,
+    )
+    solver = build_solver("pycma", dim=16, cfg=cfg, seed=123)
+    for w in solver.walkers:
+        assert w.mean_norm <= max_norm + 1e-9
+
+    z, _ = solver.ask()
+    assert np.all(np.linalg.norm(z, axis=1) <= max_norm + 1e-9)
+    assert any(
+        w._last_raw_z is not None
+        and np.any(np.linalg.norm(w._last_raw_z, axis=1) > max_norm)
+        for w in solver.walkers
+    )
+
+    solver.resample_batch(z, [0, 3, 7])
+    assert np.all(np.linalg.norm(z, axis=1) <= max_norm + 1e-9)
+
+    target = np.full(16, 10.0)
+    for _ in range(5):
+        z, _ = solver.ask()
+        assert np.all(np.linalg.norm(z, axis=1) <= max_norm + 1e-9)
+        solver.tell(z, -np.linalg.norm(z - target, axis=1))
+        for w in solver.walkers:
+            assert w.mean_norm <= max_norm + 1e-9
+            assert w._last_raw_z is None
+
+
+def test_init_pool_sampling(tmp_path) -> None:
+    pool = np.array([[1.0, -1.0, 0.5, 0.25], [-0.5, 0.75, -1.0, 1.5]], dtype=np.float32)
+    pool_path = tmp_path / "pool.npy"
+    np.save(pool_path, pool)
+
+    cfg = CMAConfig(
+        n_populations=3,
+        popsize=4,
+        sigma0=0.4,
+        init_pool_path=str(pool_path),
+        opts={"bounds": [-2.5, 2.5]},
+    )
+    solver = build_solver("pycma", dim=4, cfg=cfg, seed=99)
+    for w in solver.walkers:
+        assert any(np.allclose(w.mean, row, atol=1e-5) for row in pool)
+
+    solver.walkers[0].restart()
+    assert any(np.allclose(solver.walkers[0].mean, row, atol=1e-5) for row in pool)
+
+    bad_cfg = CMAConfig(n_populations=1, popsize=4, init_pool_path=str(pool_path))
+    with pytest.raises(ValueError, match="init_pool"):
+        build_solver("pycma", dim=8, cfg=bad_cfg, seed=1)
+
+
+def test_two_stage_screen_cma(tmp_path) -> None:
+    rng = np.random.default_rng(0)
+    pool = rng.uniform(-1.0, 1.0, size=(20, 4)).astype(np.float32)
+    pool[0] = np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float32)
+    pool[1] = np.array([-2.0, -2.0, -2.0, -2.0], dtype=np.float32)
+    pool_path = tmp_path / "screen_pool.npy"
+    np.save(pool_path, pool)
+
+    cfg = CMAConfig(
+        n_populations=2,
+        popsize=4,
+        sigma0=0.3,
+        stagnation_steps=5,
+        init_pool_path=str(pool_path),
+        screen_budget=10,
+        screen_min_dist=1.0,
+    )
+    solver = build_solver("pycma", dim=4, cfg=cfg, seed=5)
+
+    counter = [0]
+
+    def decode_stub(z: np.ndarray) -> list[str | None]:
+        out: list[str | None] = []
+        for row in z:
+            counter[0] += 1
+            ring = "c1ccccc1" if float(np.sum(row)) >= 0 else "c1ccncc1"
+            out.append("C" * (2 + counter[0]) + ring)
+        return out
+
+    oracle = Oracle(
+        _LengthFeaturizer(),
+        lambda X: np.clip(0.1 + 0.02 * X[:, 0], 0.0, 0.95),
+    )
+    summary, _ = run_search(
+        solver=solver,
+        decode_fn=decode_stub,
+        oracle=oracle,
+        output_dir=tmp_path / "run_screen",
+        solver_name="pycma",
+        seed=5,
+        oracle_budget=26,
+        screen_budget=10,
+        screen_min_dist=1.0,
+        show_progress=False,
+    )
+    assert summary["screen_calls"] == 10
+    assert summary["screen_seeds_queued"] >= 2
+    assert summary["oracle_calls"] == 26
+    walkers = pd.read_csv(tmp_path / "run_screen" / "walkers.csv")
+    assert (
+        int(walkers["oracle_calls"].sum()) + summary["screen_calls"]
+        == summary["oracle_calls"]
+    )
+
+
+def test_stagnation_tol_and_dd_cma_diagnostics() -> None:
+    # Sub-tolerance noise ticks and cached duplicates must not reset stagnation
+    cfg = CMAConfig(
+        n_populations=1,
+        popsize=6,
+        sigma0=0.4,
+        init_std=0.0,
+        stagnation_steps=3,
+        stagnation_tol=0.05,
+    )
+    w = CMAWalker(0, 4, cfg, init_seed=1, es_seed=2)
+    w.tell(w.ask(), np.linspace(0.10, 0.40, 6), novel_mask=np.ones(6, dtype=bool))
+    w.tell(w.ask(), np.linspace(0.10, 0.41, 6), novel_mask=np.ones(6, dtype=bool))
+    w.tell(w.ask(), np.linspace(0.10, 0.95, 6), novel_mask=np.zeros(6, dtype=bool))
+    assert w.restarts == 0
+    w.tell(w.ask(), np.linspace(0.10, 0.43, 6), novel_mask=np.ones(6, dtype=bool))
+    assert w.restarts == 1
+
+    # Flat all-duplicate batch cleanly triggers pycma tolflatfitness restart
+    w.tell(w.ask(), np.full(6, 0.85), novel_mask=np.zeros(6, dtype=bool))
+    assert w.restarts == 2
+
+    # sigma reflects minstd floor and axis_ratio uses linear stds
+    w_diag = CMAWalker(
+        0,
+        8,
+        CMAConfig(
+            popsize=10,
+            sigma0=0.30,
+            opts={"CMA_diagonal_decoding": 1, "minstd": 0.22},
+        ),
+        init_seed=5,
+        es_seed=6,
+    )
+    for _ in range(25):
+        z = w_diag.ask()
+        w_diag.tell(z, -np.sum((z * np.arange(1, 9)) ** 2, axis=1))
+    assert w_diag.sigma >= 0.22 - 1e-6
+    expected_ar = max(
+        float(np.max(w_diag._es.stds) / np.min(w_diag._es.stds)),
+        float(np.max(w_diag._es.sm.D) / np.min(w_diag._es.sm.D)),
+    )
+    assert np.isclose(w_diag.axis_ratio, expected_ar)

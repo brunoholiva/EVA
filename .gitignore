@@ -6,4 +6,6 @@ results/
 .venv/
 *.parquet
 notebooks/cache/
+external/
+.vscode/
 

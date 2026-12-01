@@ -1,21 +1,19 @@
-"""MiniMol featurization, TabPFN activity scoring, deduplication, and scaffolds."""
+"""MiniMol 512D featurization, TabPFN v3.5 scoring, and deduplicating Oracle."""
 
 from __future__ import annotations
 
 import os
 import sys
 import types
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from contextlib import contextmanager, redirect_stderr
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import joblib
 import numpy as np
-from rdkit import Chem, DataStructs
-from rdkit.Chem import rdFingerprintGenerator
-from rdkit.Chem.Scaffolds.MurckoScaffold import GetScaffoldForMol, MakeScaffoldGeneric
+from rdkit import Chem
 from rdkit.rdBase import DisableLog
 
 if TYPE_CHECKING:
@@ -24,153 +22,10 @@ if TYPE_CHECKING:
 DisableLog("rdApp.*")
 
 INVALID_OBJECTIVE: float = -1.0
-"""Maximization objective assigned to invalid or duplicate molecules."""
+"""Maximization objective assigned to invalid molecular decodes."""
 
 N_MINIMOL_FEATURES: int = 512
-
-CIRCLE_DISTANCE_THRESHOLD: float = 0.75
-"""Default Tanimoto distance cutoff ``t`` for ``#Circles`` (Xie et al., ICLR 2023)."""
-
-DIVERSE_TOP_K: int = 10
-"""Default circle count ``K`` for ``Diverse AUC Top-K``."""
-
-_MORGAN_GEN = None
-
-
-def _morgan_generator():
-    """Lazily initialize ECFP4 (radius=2, 2048-bit) Morgan generator."""
-    global _MORGAN_GEN
-    if _MORGAN_GEN is None:
-        _MORGAN_GEN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
-    return _MORGAN_GEN
-
-
-@dataclass(frozen=True)
-class CircleMetrics:
-    """Diversity and sample-efficiency metrics under ``#Circles`` sphere exclusion."""
-
-    n_circles: int = 0
-    diverse_top_k: float = 0.0
-    diverse_auc_top_k: float = 0.0
-
-
-def _greedy_circles(
-    ordered: Iterable[tuple[float, int, Any]],
-    max_sim: float,
-    limit: int | None = None,
-) -> list[float]:
-    """Return scores of greedily selected circle centers from score-sorted *ordered*."""
-    centers: list[Any] = []
-    scores: list[float] = []
-    for pa, _, fp in ordered:
-        if (
-            not centers
-            or max(DataStructs.BulkTanimotoSimilarity(fp, centers)) < max_sim
-        ):
-            centers.append(fp)
-            scores.append(pa)
-            if limit is not None and len(centers) >= limit:
-                break
-    return scores
-
-
-def circle_metrics(
-    hits: Iterable[tuple[str, float, int]],
-    oracle_budget: int,
-    distance_threshold: float = CIRCLE_DISTANCE_THRESHOLD,
-    top_k: int = DIVERSE_TOP_K,
-    n_checkpoints: int = 100,
-) -> CircleMetrics:
-    """Compute ``#Circles(t)`` and ``Diverse AUC Top-K(t)`` up to *oracle_budget*.
-
-    Parameters
-    ----------
-    hits : iterable of ``(smiles, p_active, oracle_call)``
-        Active molecules (e.g. ``P(active) >= 0.6``) and their discovery call index.
-    oracle_budget : int
-        Total oracle-call budget ``B``; hits with ``oracle_call > B`` are excluded.
-    distance_threshold : float
-        Minimum pairwise Tanimoto distance ``d = 1 - sim > t`` between circle centers.
-    top_k : int
-        Number of top circle centers averaged for ``diverse_top_k`` and its AUC.
-    n_checkpoints : int
-        Number of evenly spaced budget intervals for trapezoidal AUC integration.
-    """
-    if oracle_budget <= 0 or top_k <= 0:
-        return CircleMetrics()
-
-    max_sim = 1.0 - float(distance_threshold)
-    gen = _morgan_generator()
-    items: list[tuple[float, int, Any]] = []
-    for smi, pa, call in hits:
-        if int(call) > oracle_budget:
-            continue
-        mol = Chem.MolFromSmiles(smi)
-        if mol is None:
-            continue
-        items.append((float(pa), int(call), gen.GetFingerprint(mol)))
-
-    if not items:
-        return CircleMetrics()
-
-    items.sort(key=lambda x: (-x[0], x[1]))
-    n_circles = len(_greedy_circles(items, max_sim))
-    final_scores = _greedy_circles(items, max_sim, limit=top_k)
-    diverse_top_k = float(sum(final_scores) / top_k)
-
-    grid = np.linspace(0.0, float(oracle_budget), n_checkpoints + 1)
-    curve = np.empty(len(grid), dtype=np.float64)
-    for idx, c in enumerate(grid):
-        sub_scores = _greedy_circles(
-            (it for it in items if it[1] <= c), max_sim, limit=top_k
-        )
-        curve[idx] = sum(sub_scores) / top_k
-    auc = float(np.trapz(curve, grid) / oracle_budget)
-
-    return CircleMetrics(
-        n_circles=n_circles,
-        diverse_top_k=diverse_top_k,
-        diverse_auc_top_k=auc,
-    )
-
-
-def canonicalize_smiles(smiles: str) -> str | None:
-    """Return round-trip-valid canonical SMILES for *smiles*, or ``None``."""
-    if not smiles:
-        return None
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-    try:
-        canonical = Chem.MolToSmiles(mol)
-        if not canonical or Chem.MolFromSmiles(canonical) is None:
-            return None
-        return canonical
-    except Exception:
-        return None
-
-
-def generic_scaffold(smiles: str) -> str:
-    """Return canonical SMILES of the generic Murcko scaffold.
-
-    Acyclic molecules return ``"acyclic"``; parse or valence failures return
-    ``"invalid"``.
-    """
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return "invalid"
-    try:
-        scaffold = GetScaffoldForMol(mol)
-    except Exception:
-        return "invalid"
-    if not scaffold or not scaffold.GetRingInfo().NumRings():
-        return "acyclic"
-    generic = Chem.MolToSmiles(scaffold)
-    try:
-        generic = Chem.MolToSmiles(MakeScaffoldGeneric(scaffold))
-    except Exception:
-        pass
-    return generic
+"""Dimensionality of MiniMol ONNX molecular fingerprints."""
 
 
 def _ensure_pandas_tools_stub() -> None:
@@ -194,8 +49,8 @@ class MinimolFeaturizer:
     def transform(self, smiles: list[str]) -> np.ndarray:
         """Featurize *smiles* into ``(n, 512)`` float32 features.
 
-        Any rare molecule that fails graph construction receives ``NaN``s so a
-        single degenerate decode cannot abort an entire search run.
+        Any rare molecule that fails graph construction receives ``NaN`` rows so
+        a single degenerate decode cannot abort a search run.
         """
         if not smiles:
             return np.empty((0, self.n_features), dtype=np.float32)
@@ -229,7 +84,7 @@ class MinimolFeaturizer:
 
 
 def move_model_to_device(model: TabPFNClassifier, device: str) -> TabPFNClassifier:
-    """Transfer TabPFN parameters and KV-caches to *device*."""
+    """Transfer TabPFN parameters and cached KV tensors to *device*."""
     model.to(device)
     if hasattr(model, "executor_") and hasattr(model.executor_, "kv_caches"):
         model.executor_.kv_caches = [
@@ -238,22 +93,33 @@ def move_model_to_device(model: TabPFNClassifier, device: str) -> TabPFNClassifi
     return model
 
 
+def _resolve_device(device: str) -> str:
+    """Fall back to ``'cpu'`` when a CUDA device is requested but unavailable."""
+    if device.startswith("cuda"):
+        import torch
+
+        if not torch.cuda.is_available():
+            return "cpu"
+    return device
+
+
 def load_tabpfn(path: str | Path, device: str = "cuda") -> TabPFNClassifier:
-    """Load a joblib-persisted TabPFNClassifier onto *device*."""
+    """Load a joblib-persisted ``TabPFNClassifier`` onto *device* (falls back to CPU)."""
+    target_device = _resolve_device(device)
     model: TabPFNClassifier = joblib.load(path)
     model.inference_precision = "autocast"
-    if device != "cpu":
+    if target_device != "cpu":
         conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
         if "expandable_segments" not in conf:
             extra = "expandable_segments:True"
             os.environ["PYTORCH_CUDA_ALLOC_CONF"] = f"{conf},{extra}" if conf else extra
-        move_model_to_device(model, device)
+        move_model_to_device(model, target_device)
     return model
 
 
 @contextmanager
 def _quiet_stderr():
-    """Silence TabPFN's internal tqdm output on stderr."""
+    """Silence TabPFN's internal tqdm progress bar on stderr."""
     with open(os.devnull, "w") as devnull, redirect_stderr(devnull):
         yield
 
@@ -268,6 +134,36 @@ def predict_p_active(X: np.ndarray, model: TabPFNClassifier) -> np.ndarray:
     with _quiet_stderr():
         probs = model.predict_proba(X)
     return np.asarray(probs[:, 1], dtype=np.float64)
+
+
+def cap_novel_batch(
+    canonical: list[str | None],
+    seen: set[str],
+    remaining_budget: int,
+) -> tuple[list[str | None], list[bool], bool]:
+    """Truncate novel SMILES in *canonical* so at most *remaining_budget* are charged.
+
+    Returns ``(batch_for_oracle, included_mask, hit_cap)`` where invalid and
+    duplicate entries are retained while novel entries beyond *remaining_budget*
+    are excluded.
+    """
+    novel_planned: set[str] = set()
+    batch_for_oracle: list[str | None] = []
+    included_mask: list[bool] = []
+    hit_cap = False
+
+    for can in canonical:
+        if can is None or can in seen or can in novel_planned:
+            batch_for_oracle.append(can)
+            included_mask.append(True)
+        elif len(novel_planned) < remaining_budget:
+            novel_planned.add(can)
+            batch_for_oracle.append(can)
+            included_mask.append(True)
+        else:
+            hit_cap = True
+            included_mask.append(False)
+    return batch_for_oracle, included_mask, hit_cap
 
 
 @dataclass
@@ -287,12 +183,15 @@ class Oracle:
     """Deduplicating molecular scorer backed by MiniMol + TabPFN.
 
     First-seen valid canonical SMILES are featurized and scored once. Invalid
-    (``None``) and duplicate canonical SMILES receive ``INVALID_OBJECTIVE``
-    (``-1.0``) and consume zero oracle calls.
+    (``None``) decodes receive ``INVALID_OBJECTIVE`` (``-1.0``) and consume
+    zero oracle calls. Duplicate valid canonical SMILES also consume zero
+    oracle calls and return their cached true ``P(active)`` in ``objectives``
+    so Active CMA-ES does not assign negative covariance weights to revisited
+    peaks.
 
     Parameters
     ----------
-    featurizer : MinimolFeaturizer or similar
+    featurizer : MinimolFeaturizer or compatible
         Transforms ``list[str]`` into a 2D feature array.
     predict_fn : callable
         Maps feature matrix ``X`` to 1D ``P(active)`` probabilities.
@@ -306,15 +205,22 @@ class Oracle:
         self._featurizer = featurizer
         self._predict_fn = predict_fn
         self.seen: set[str] = set()
+        self.scores: dict[str, float] = {}
 
     @classmethod
     def from_pretrained(
-        cls, predictor_path: str | Path, device: str = "cuda"
+        cls,
+        predictor_path: str | Path,
+        device: str = "cuda",
     ) -> Oracle:
         """Load ``MinimolFeaturizer`` and ``TabPFN`` from *predictor_path*."""
         model = load_tabpfn(predictor_path, device=device)
         featurizer = MinimolFeaturizer()
         return cls(featurizer, lambda X: predict_p_active(X, model))
+
+    def fresh_copy(self) -> Oracle:
+        """Create a new ``Oracle`` sharing the loaded model with cleared seen/score caches."""
+        return Oracle(self._featurizer, self._predict_fn)
 
     def score(self, canonical: list[str | None]) -> BatchScore:
         """Score a batch of canonical SMILES (``None`` for invalid decodes)."""
@@ -357,6 +263,16 @@ class Oracle:
                 good = idx[finite]
                 objectives[good] = pa[finite]
                 p_active[good] = pa[finite]
+                for g, val in zip(good, pa[finite]):
+                    smi_g = out_canonical[int(g)]
+                    if smi_g is not None:
+                        self.scores[smi_g] = float(val)
+
+        # Return cached true P(active) for duplicate valid SMILES (0 oracle calls)
+        for j in np.flatnonzero(valid_mask & ~oracle_mask):
+            smi_d = out_canonical[int(j)]
+            if smi_d is not None and smi_d in self.scores:
+                objectives[int(j)] = self.scores[smi_d]
 
         n_valid = int(valid_mask.sum())
         n_oracle = int(oracle_mask.sum())

@@ -1,4 +1,4 @@
-"""ChemBed SELFIES Transformer VAE wrapper (256D continuous latent space)."""
+"""ChemBed SELFIES Transformer VAE wrapper (256D or whitened-PCA latent space)."""
 
 from __future__ import annotations
 
@@ -15,43 +15,37 @@ from chembed import encode as enc
 from rdkit import Chem
 from rdkit.rdBase import DisableLog
 
+from eva.chemistry import canonicalize_smiles
+
 DisableLog("rdApp.*")
 
 MAX_SELFIES_TOKENS = 200
 """Reject decoded SELFIES longer than 200 tokens."""
 
 
-def _selfies_to_canonical(selfies_str: str) -> str | None:
-    """Convert one SELFIES string to canonical SMILES, or ``None`` if invalid."""
+def selfies_to_canonical(selfies_str: str) -> str | None:
+    """Convert one SELFIES string to round-trip canonical SMILES, or ``None``."""
     if not selfies_str or selfies_str.count("[") > MAX_SELFIES_TOKENS:
         return None
     try:
         smi = sf.decoder(selfies_str)
-        if not smi:
-            return None
-        mol = Chem.MolFromSmiles(smi)
-        if mol is None:
-            return None
-        canonical = Chem.MolToSmiles(mol)
-        if not canonical or Chem.MolFromSmiles(canonical) is None:
-            return None
-        return canonical
     except Exception:
         return None
+    return canonicalize_smiles(smi) if smi else None
 
 
 class ChemBedVAE:
-    """Encode and decode molecules in ChemBed's 256D (or PCA-whitened) latent space.
+    """Encode and decode molecules in ChemBed's 256D (or whitened-PCA) latent space.
 
     Parameters
     ----------
     repo_id : str, default="3BioCompBio/chembed-default"
         HuggingFace model repository ID.
     device : str, default="cuda"
-        Target device (``"cuda"`` or ``"cpu"``).
+        Target compute device (``"cuda"`` or ``"cpu"``).
     pca_path : str, Path, or None, default=None
         Optional joblib-persisted ``sklearn.decomposition.PCA`` transform
-        (whitened active subspace). When set, :attr:`latent_dim` becomes
+        (whitened drug-like subspace). When set, :attr:`latent_dim` becomes
         ``pca.n_components_`` and :meth:`decode` / :meth:`encode` map
         transparently through ``inverse_transform`` / ``transform``.
     """
@@ -62,8 +56,8 @@ class ChemBedVAE:
         device: str = "cuda",
         pca_path: str | Path | None = None,
     ) -> None:
-        use_cuda = device == "cuda" and torch.cuda.is_available()
-        self.device = torch.device("cuda" if use_cuda else "cpu")
+        use_cuda = device.startswith("cuda") and torch.cuda.is_available()
+        self.device = torch.device(device if use_cuda else "cpu")
         self._vae = checkpoint_utils.load_vae_from_hub(
             device=self.device, repo_id=repo_id
         )
@@ -82,11 +76,13 @@ class ChemBedVAE:
         )
         torch.set_float32_matmul_precision("high")
 
-    def decode(self, z: np.ndarray, batch_size: int = 256) -> list[str | None]:
-        """Decode latent vectors ``(n, latent_dim)`` directly to canonical SMILES.
+    @property
+    def vocab(self) -> set[str]:
+        """Set of SELFIES tokens supported by the underlying ChemBed model."""
+        return set(self._vae.vocab)
 
-        Invalid or over-length decodes return ``None``.
-        """
+    def decode(self, z: np.ndarray, batch_size: int = 256) -> list[str | None]:
+        """Decode latent vectors ``(n, latent_dim)`` to canonical SMILES (``None`` if invalid)."""
         if len(z) == 0:
             return []
 
@@ -101,7 +97,19 @@ class ChemBedVAE:
             selfies_list = dec.decode_zs_to_selfies(
                 z_tensor, self._vae, batch_size=batch_size
             )
-        return [_selfies_to_canonical(s) for s in selfies_list]
+        return [selfies_to_canonical(s) for s in selfies_list]
+
+    def encode_selfies(
+        self, selfies_list: list[str], batch_size: int = 256
+    ) -> np.ndarray:
+        """Encode validated SELFIES strings into ``(len(selfies_list), latent_dim)``."""
+        if not selfies_list:
+            return np.empty((0, self.latent_dim), dtype=np.float32)
+        zs = enc.encode_multiple_selfies(selfies_list, self._vae, batch_size=batch_size)
+        arr = zs.squeeze(1).cpu().numpy().astype(np.float32)
+        if self._pca is not None:
+            return self._pca.transform(arr).astype(np.float32)
+        return arr
 
     def encode(self, smiles: list[str], batch_size: int = 256) -> np.ndarray:
         """Encode SMILES strings into ``(len(smiles), latent_dim)`` latent vectors."""
