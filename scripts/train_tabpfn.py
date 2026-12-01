@@ -22,7 +22,7 @@ import pandas as pd
 from tabpfn import TabPFNClassifier
 from tabpfn.constants import ModelVersion
 
-from oracle import MinimolFeaturizer, move_model_to_device
+from eva.oracle import MinimolFeaturizer, move_model_to_device
 
 
 def load_data(csv_path: Path) -> tuple[list[str], np.ndarray]:
