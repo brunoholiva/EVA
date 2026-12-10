@@ -8,7 +8,7 @@ dependencies = [
     "scikit-learn==1.9.0", "selfies==2.2.0",
     "tabpfn==9.0.0",
     "chembed==1.0.1", "lightning==2.6.5",
-    "chembl-structure-pipeline==1.2.4", "setuptools==81.0.0",
+    "chembl-structure-pipeline==1.2.4", "setuptools==81.0.0", "fastparquet==2026.5.0",
     "cma==4.5.0", "tqdm==4.70.1",
     "matplotlib==3.11.1",
     "huggingface-hub==1.26.0",
@@ -16,14 +16,13 @@ dependencies = [
     # datamol is pinned because 0.13+ requires rdkit>=2024.9.1, which would
     # break this project's deliberate rdkit==2023.9.6 pin.
     "minimol-onnx==0.1.1", "datamol==0.12.5", "torch-geometric==2.8.1",
-    "onnxruntime==1.30.0",
 ]
 
 [dependency-groups]
 dev = ["pytest==9.1.1", "ruff==0.15.11", "black==26.3.1"]
-cpu = ["torch==2.13.0"]
-cu126 = ["torch==2.13.0"]
-cu130 = ["torch==2.13.0"]
+cpu = ["torch==2.13.0", "onnxruntime==1.30.0"]
+cu126 = ["torch==2.13.0", "onnxruntime==1.30.0"]
+cu130 = ["torch==2.13.0", "onnxruntime-gpu==1.30.0"]
 
 [tool.uv]
 package = false
@@ -41,6 +40,13 @@ dependency-metadata = [
     # numpy>=2.0. This project pins rdkit 2023.9.6 / numpy 1.26.4, and those
     # floors are never actually needed -- only chembed.decode/encode are used.
     { name = "chembed", version = "1.0.1", requires-dist = [] },
+    # minimol-onnx hardcodes CPU onnxruntime in requires-dist; omit onnxruntime
+    # here and select onnxruntime vs onnxruntime-gpu per dependency group so
+    # both wheels never collide in site-packages/onnxruntime/.
+    { name = "minimol-onnx", version = "0.1.1", requires-dist = [
+        "datamol", "loguru", "networkx", "numpy", "pandas",
+        "rdkit", "scipy", "torch", "torch-geometric",
+    ] },
 ]
 
 [[tool.uv.index]]
@@ -67,10 +73,10 @@ torch = [
 
 [tool.ruff]
 line-length = 88
-extend-exclude = ["notebooks", "external", "scripts/update_poster_plots.py"]
+extend-exclude = ["notebooks", "external"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "D", "N"]
+select = ["E4", "E7", "E9", "F", "I", "D", "N", "B", "UP", "SIM", "RUF"]
 ignore = ["N803", "N806"]
 
 [tool.ruff.lint.pydocstyle]

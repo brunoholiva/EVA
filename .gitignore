@@ -5,7 +5,15 @@ sandbox/
 results/
 .venv/
 *.parquet
-notebooks/cache/
+notebooks/
 external/
 .vscode/
+docs/
+configs/
+eva_algorithm.pdf
+eva_algorithm.svg
+scripts/benchmark_stage1_scouts.py
+scripts/build_offline_pool_benchmark.py
+scripts/diagnose_funnel.py
+scripts/update_poster_plots.py
 
