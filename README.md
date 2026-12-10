@@ -1,64 +1,85 @@
-# EVA: Evolution of Viable Antibiotics
+# EVA
 
-Barebones multi-population **CMA-ES** (`pycma`) search in the 256D continuous
-latent space of the [ChemBed](https://link.springer.com/article/10.1186/s13321-026-01243-0)
-SELFIES Transformer VAE, scored by a **TabPFN v3.5** antimicrobial classifier on
-**MiniMol** 512D fingerprints.
+EVA (Evolution of Viable Antibiotics) applies Covariance Matrix Adaptation - Evolution Strategy (CMA-ES) to optimize the antibiotic activity of generated molecules. It works by searching a chemical latent space (in this case, ChemBed-VAE), and scoring molecules using a predictive model (TabPFN-3.5 + MiniMol embeddings, see [brood](https://github.com/brunoholiva/brood) for more information on the oracle).
 
-*(Earlier `pyribs` CMA-MAE / MAP-Elites experiments are preserved on branch
-`legacy/qd-pyribs`, tag `v0.1-qd-final`.)*
+## Installation
 
-## Layout
-
-| File | Role |
-| :--- | :--- |
-| `vae.py` | `ChemBedVAE`: 256D (or whitened-PCA) latent $\leftrightarrow$ canonical SMILES in a single pass |
-| `oracle.py` | `MinimolFeaturizer`, `TabPFN` inference, SMILES deduplication, generic Murcko scaffolds, and `#Circles` / `Diverse AUC Top-10` |
-| `solvers.py` | `MultiCMA` ($K$ independent `pycma` walkers with Soft Restart, IPOP doubling, and `[cma.opts]` passthrough) and `NaiveSolver` (`N(0, I)` baseline) |
-| `EVA.py` | Oracle-budget loop (`tqdm`), pre-scoring latent deduplication, `CandidateStore`, CSV/JSON outputs, and CLI |
-| `config.py` / `config.toml` | Minimal typed TOML configuration (`stdlib` `tomllib`) |
-| `scripts/fit_latent_pca.py` | Fits oracle-free whitened PCA (`data/pca_prior.joblib`) from 150k prior-generated ChemBed molecules |
-| `scripts/train_tabpfn.py` | Fits `data/predictor/tabpfn_minimol.joblib` from training SMILES |
-
-## Setup
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv python pin 3.12
+
+# NVIDIA GPU with CUDA 13.0 (default; enables GPU PyTorch + GPU MiniMol ONNX)
 uv sync
+
+# NVIDIA GPU with CUDA 12.x (GPU PyTorch + CPU MiniMol ONNX)
+uv sync --no-group cu130 --group cu126
+```
+
+## Preparing the data
+
+Place the training dataset at `data/predictor/predictor_training_data.csv`, then build the predictor, PCA model, and ChEMBL molecules starting pool:
+
+```bash
+uv run python scripts/train_tabpfn.py \
+    --csv data/predictor/predictor_training_data.csv \
+    --out data/predictor/tabpfn_minimol.joblib
+
+uv run python scripts/fit_chembl_pca.py \
+    --n-samples 100000 --variance 0.99 --out data/pca_chembl.joblib
+
+uv run python scripts/build_chembl_init_pool.py \
+    --n-samples 100000 --seed 12345 \
+    --pca-path data/pca_chembl.joblib --out data/chembl_init_pool_100k.npy
 ```
 
 ## Usage
 
+Run EVA with the default config ([`config.toml`](config.toml)):
+
 ```bash
-# Run default config (5 independent pycma walkers, 100k oracle-call budget)
-uv run python EVA.py --config config.toml
-
-# Multi-seed comparison: pycma vs N(0, I) naive baseline
-uv run python EVA.py --config config.toml --run-name pycma_base --seeds 1,2,3
-uv run python EVA.py --config config.toml --solver naive --run-name naive_base --seeds 1,2,3
-
-# Also stream per-attempt all_evaluations.csv (~40 MB per 100k budget)
-uv run python EVA.py --config config.toml --save-all
+uv run python EVA.py --config config.toml --seeds 1,2,3
 ```
 
-### Outputs (`results/<run_name>/`)
+Run the random baselines:
 
-- `candidates.csv`: unique valid molecules with `P(active) >= hit_threshold`,
-  ranked descending (`rank, canonical_smiles, p_active, generic_scaffold, walker_id, step, oracle_call`).
-- `curve.csv`: per-step trajectory (`oracle_calls`, `validity`, `best_p_active`,
-  `n_hits_05/06/08`, `unique_scaffolds_06`, `walker_spread`, `mean_norm_mean`,
-  `sigma_mean`, `sigma_min`, `axis_ratio_max`, `restarts`).
-- `walkers.csv`: per-walker diagnostics (`popsize`, `attempts`, `oracle_calls`,
-  `duplicate_rate`, `best_p_active`, `n_hits_05/06/08`, `hit_share_06`,
-  `unique_scaffolds_06`, `mean_norm`, `sigma`, `axis_ratio`, `restarts`,
-  `steps_since_restart`).
-- `summary.json` & `config.json`: final metrics (`#Circles(0.75)`, `Diverse AUC Top-10`, walker contribution share, scaffold cluster share) and resolved config.
-- `all_evaluations.csv`: written only when `save_all = true` or `--save-all` is passed.
+```bash
+# Naive ChemBed sampling
+uv run python EVA.py --config config.toml --solver naive --run-name naive_baseline --seeds 1,2,3
 
-## Development
+# Random ChEMBL screen
+uv run python scripts/run_chembl_screen.py --seeds 1,2,3 --oracle-budget 100000
+```
+
+Run the REINVENT 4 benchmark (needs a separate install):
+
+```bash
+git clone --branch v4.9 --depth 1 https://github.com/MolecularAI/REINVENT4.git external/REINVENT4
+uv sync --directory external/REINVENT4
+
+uv run python benchmarks/reinvent/run_reinvent.py --mode no_df --seeds 1,2,3
+uv run python benchmarks/reinvent/run_reinvent.py --mode with_df --seeds 1,2,3
+```
+
+See [`scripts/README.md`](scripts/README.md) for all data-prep, baseline, evaluation, and visualization scripts.
+
+
+Outputs are written to `results/<run_name>/`:
+- `candidates.csv` — unique hits (`P(active) >= hit_threshold`) ranked by score
+- `curve.csv` — per-step progress
+- `walkers.csv` — per-walker stats
+- `summary.json` and `config.json` — final metrics (Novel `#Circles(0.75)` at `P >= 0.6` and `P >= 0.8`, unfiltered `#Circles(0.75)`) and resolved config
+
+## Tests
 
 ```bash
 uv run pytest -q
 uv run ruff check .
-uv run black .
 ```
+
+## Methodology
+
+EVA searches for diverse, novel antibiotic candidates using the `P(active)` objective:
+
+![EVA algorithm overview](eva_algorithm.png)
+
