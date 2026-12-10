@@ -14,34 +14,17 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import joblib
-import numpy as np
-import pandas as pd
-from tabpfn import TabPFNClassifier
-from tabpfn.constants import ModelVersion
+import joblib  # noqa: E402
+import numpy as np  # noqa: E402
+from tabpfn import TabPFNClassifier  # noqa: E402
+from tabpfn.constants import ModelVersion  # noqa: E402
 
-from eva.oracle import MinimolFeaturizer, move_model_to_device
-
-
-def load_data(csv_path: Path) -> tuple[list[str], np.ndarray]:
-    """Load SMILES and binary activity labels from *csv_path*."""
-    df = pd.read_csv(csv_path)
-    smiles_col = next(
-        (c for c in ("SMILES", "standardized_smiles") if c in df.columns), None
-    )
-    if smiles_col is None:
-        raise ValueError(f"No SMILES column in {csv_path}")
-
-    target_col = next(
-        (c for c in ("target", "antimicrobial_activity") if c in df.columns), None
-    )
-    if target_col is None:
-        raise ValueError(f"No target column in {csv_path}")
-
-    data = df[[smiles_col, target_col]].dropna()
-    return data[smiles_col].tolist(), data[target_col].to_numpy()
+from eva.chemistry import read_activity_csv  # noqa: E402
+from eva.oracle import MinimolFeaturizer, move_model_to_device  # noqa: E402
 
 
 def main() -> None:
@@ -53,15 +36,18 @@ def main() -> None:
         "--features-dir", type=Path, help="Dir with X_train.npy/y_train.npy"
     )
     parser.add_argument("--out", type=Path, required=True, help="Output joblib path")
+    parser.add_argument(
+        "--device", default="cuda", help="Torch/ONNX device (default: cuda)"
+    )
     args = parser.parse_args()
 
     if args.features_dir is not None:
         X = np.load(args.features_dir / "X_train.npy")
         y = np.load(args.features_dir / "y_train.npy")
     else:
-        smiles, y = load_data(args.csv)
+        smiles, y = read_activity_csv(args.csv)
         print(f"Computing MiniMol fingerprints for {len(smiles):,} molecules...")
-        X = MinimolFeaturizer().transform(smiles)
+        X = MinimolFeaturizer(device=args.device).transform(smiles)
 
     n_pos = int(y.sum())
     print(
@@ -71,7 +57,7 @@ def main() -> None:
     t0 = time.perf_counter()
     model = TabPFNClassifier.create_default_for_version(
         ModelVersion.V3_5,
-        device="cuda",
+        device=args.device,
         random_state=42,
         fit_mode="fit_with_cache",
         show_progress_bar=True,
@@ -81,6 +67,7 @@ def main() -> None:
         f"Fit completed in {time.perf_counter() - t0:.1f}s; moving KV-cache to CPU..."
     )
 
+    model.show_progress_bar = False
     move_model_to_device(model, "cpu")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, args.out)

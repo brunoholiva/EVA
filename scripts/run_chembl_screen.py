@@ -2,7 +2,7 @@
 
 Samples ``oracle_budget`` unique molecules per seed from GuacaMol (ChEMBL 24,
 ``katielink/GuacaMol`` ``guacamol_v1_train.smiles``) with strict 0% overlap
-against the GNEtolC oracle training set, scores them through EVA's exact
+against the oracle training set, scores them through EVA's exact
 ``MinimolFeaturizer`` + ``TabPFN`` ``Oracle``, and saves standard EVA outputs
 (``candidates.csv``, ``curve.csv``, ``walkers.csv``, ``summary.json``,
 ``config.json``) compatible with ``scripts/evaluate.py``.
@@ -30,7 +30,7 @@ from eva.chemistry import (  # noqa: E402
     load_guacamol_smiles,
     load_training_active_fps,
 )
-from eva.oracle import Oracle  # noqa: E402
+from eva.oracle import Oracle, configure_cuda_allocator  # noqa: E402
 from eva.server import OracleSession  # noqa: E402
 from eva.tracking import print_summary  # noqa: E402
 
@@ -60,7 +60,10 @@ def run_chembl_screen_seed(
         if featurizer is None or predict_fn is None:
             raise ValueError("Provide either oracle or both featurizer and predict_fn")
         oracle = Oracle(featurizer, predict_fn)
-    session = OracleSession(
+
+    batch: list[str] = []
+    seen_local: set[str] = set()
+    with OracleSession(
         oracle,
         out_dir,
         solver_name=run_name,
@@ -75,11 +78,7 @@ def run_chembl_screen_seed(
             "oracle_overlap_excluded": True,
             "batch_size": batch_size,
         },
-    )
-
-    batch: list[str] = []
-    seen_local: set[str] = set()
-    try:
+    ) as session:
         for idx in perm:
             if session.budget_exhausted:
                 break
@@ -97,9 +96,6 @@ def run_chembl_screen_seed(
         if batch and not session.budget_exhausted:
             session.score_smiles(batch)
         summary = session.finalize()
-    except BaseException:
-        session.close()
-        raise
 
     return summary, session
 
@@ -138,7 +134,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"All requested seeds {seeds} already complete under {root}")
         return
 
-    print("1. Loading GNEtolC training SMILES for strict 0% overlap exclusion...")
+    configure_cuda_allocator(args.device)
+    print("1. Loading oracle training SMILES for strict 0% overlap exclusion...")
     forbidden = load_forbidden_smiles(args.oracle_csv)
     train_fps = load_training_active_fps(args.oracle_csv)
     print(

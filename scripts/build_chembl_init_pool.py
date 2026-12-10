@@ -1,7 +1,7 @@
 """Build an oracle-free, unlabeled ChEMBL latent initialization pool in pca_chembl space.
 
 Downloads the official GuacaMol (ChEMBL 24) training corpus (``katielink/GuacaMol``,
-``guacamol_v1_train.smiles``), excludes 100% of molecules present in the GNEtolC
+``guacamol_v1_train.smiles``), excludes 100% of molecules present in the
 oracle training set (raw + RDKit-canonicalized), verifies ChemBed SELFIES vocabulary
 compatibility, encodes ``n_samples`` unique molecules into ChemBed's whitened PCA
 space (``data/pca_chembl.joblib``), and writes both the ``.npy`` pool and a companion
@@ -20,27 +20,27 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import numpy as np
-import selfies as sf
-from chembed import mol_utils
-from rdkit import Chem
-from rdkit.Chem import QED, Descriptors, Lipinski, rdMolDescriptors
-from tqdm import tqdm
+import numpy as np  # noqa: E402
+from rdkit import Chem  # noqa: E402
+from rdkit.Chem import QED, Descriptors, Lipinski, rdMolDescriptors  # noqa: E402
 
-from eva.chemistry import (
-    canonicalize_smiles,
+from eva.chemistry import (  # noqa: E402
     circle_metrics,
     generic_scaffold,
     load_forbidden_smiles,
     load_guacamol_smiles,
+    select_clean_chembl,
 )
-from eva.vae import MAX_SELFIES_TOKENS, ChemBedVAE
+from eva.vae import MAX_SELFIES_TOKENS, ChemBedVAE  # noqa: E402
 
 ACID_SMARTS = Chem.MolFromSmarts("[CX3](=O)[OX2H1,OX1-]")
 SULF_SMARTS = Chem.MolFromSmarts("[SX4](=[OX1])(=[OX1])[NX3]")
@@ -48,36 +48,28 @@ UREA_SMARTS = Chem.MolFromSmarts("[NX3][CX3](=[OX1])[NX3]")
 AMIDE_SMARTS = Chem.MolFromSmarts("[NX3][CX3](=[OX1])[#6]")
 
 
-def _to_clean_smiles(
-    smiles: str, vocab_set: set[str], forbidden: set[str]
-) -> str | None:
-    """Standardize, canonicalize, exclude GNEtolC overlap, and check SELFIES vocab."""
-    try:
-        std_smi = mol_utils.standardize_smiles(smiles)
-        if not std_smi:
-            return None
-        can_smi = canonicalize_smiles(std_smi)
-        if not can_smi or can_smi in forbidden:
-            return None
-        s = sf.encoder(can_smi)
-        if not s or s.count("[") > MAX_SELFIES_TOKENS:
-            return None
-        if not all(tok in vocab_set for tok in sf.split_selfies(s)):
-            return None
-        return can_smi
-    except Exception:
-        return None
+_MAX_PROPERTY_SAMPLE = 50_000
+_ENCODE_CHUNK_SIZE = 65_536
 
 
 def _characterize_pool(
     smiles_list: list[str], z_pool: np.ndarray, seed: int
 ) -> dict[str, object]:
     """Compute physicochemical, functional-group, scaffold, and latent statistics."""
+    rng = np.random.default_rng(seed)
+    if len(smiles_list) > _MAX_PROPERTY_SAMPLE:
+        prop_idx = rng.choice(
+            len(smiles_list), size=_MAX_PROPERTY_SAMPLE, replace=False
+        )
+        prop_smiles = [smiles_list[int(i)] for i in prop_idx]
+    else:
+        prop_smiles = smiles_list
+
     mws, logps, qeds, tpsas, ar_rings, rings = [], [], [], [], [], []
     n_acid = n_sulf = n_urea = n_amide = n_hetero = 0
     scaffolds: set[str] = set()
 
-    for smi in smiles_list:
+    for smi in prop_smiles:
         mol = Chem.MolFromSmiles(smi)
         if mol is None:
             continue
@@ -100,7 +92,6 @@ def _characterize_pool(
         scaffolds.add(generic_scaffold(smi))
 
     n = max(1, len(mws))
-    rng = np.random.default_rng(seed)
     sub_idx = rng.choice(
         len(smiles_list), size=min(2000, len(smiles_list)), replace=False
     )
@@ -124,6 +115,7 @@ def _characterize_pool(
 
     return {
         "n_molecules": len(smiles_list),
+        "property_sample_size": len(prop_smiles),
         "unique_generic_scaffolds": len(scaffolds),
         "subsample_2000_circles_075": cm_sub.n_circles,
         "functional_groups_frac": {
@@ -152,8 +144,19 @@ def _characterize_pool(
 def main() -> None:
     """Encode unlabeled GuacaMol ChEMBL molecules into a PCA latent init pool."""
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--n-samples", type=int, default=30_000)
+    p.add_argument(
+        "--n-samples",
+        type=int,
+        default=30_000,
+        help="Number of molecules to encode (<=0 encodes all clean molecules)",
+    )
     p.add_argument("--batch-size", type=int, default=512)
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, os.cpu_count() or 1),
+        help="CPU workers for SMILES standardization & SELFIES validation",
+    )
     p.add_argument("--seed", type=int, default=12345)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--pca-path", type=Path, default=Path("data/pca_chembl.joblib"))
@@ -166,7 +169,7 @@ def main() -> None:
     args = p.parse_args()
 
     t0 = time.perf_counter()
-    print("1. Loading GNEtolC oracle training set for strict 0% overlap exclusion...")
+    print("1. Loading oracle training set for strict 0% overlap exclusion...")
     forbidden = load_forbidden_smiles(args.oracle_csv)
     print(f"   Excluded SMILES: {len(forbidden):,}")
 
@@ -175,37 +178,29 @@ def main() -> None:
 
     print(f"3. Loading ChemBed VAE ({args.pca_path}) on {args.device}...")
     vae = ChemBedVAE(device=args.device, pca_path=args.pca_path)
-    vocab_set = vae.vocab
 
-    rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(len(chembl_lines))
-
-    clean_smiles: list[str] = []
-    seen: set[str] = set()
-    n_overlap = 0
-    n_skipped = 0
-    with tqdm(total=args.n_samples, desc="Selecting ChEMBL pool", unit="mol") as pbar:
-        for idx in perm:
-            if len(clean_smiles) >= args.n_samples:
-                break
-            raw = chembl_lines[int(idx)]
-            if raw in forbidden:
-                n_overlap += 1
-                continue
-            can = _to_clean_smiles(raw, vocab_set, forbidden)
-            if can is None:
-                n_skipped += 1
-                continue
-            if can in seen:
-                continue
-            seen.add(can)
-            clean_smiles.append(can)
-            pbar.update(1)
+    clean_smiles, clean_selfies, n_overlap, n_skipped = select_clean_chembl(
+        chembl_lines,
+        vae.vocab,
+        forbidden,
+        n_samples=args.n_samples,
+        seed=args.seed,
+        max_tokens=MAX_SELFIES_TOKENS,
+        n_workers=args.workers,
+        desc="Selecting ChEMBL pool",
+    )
 
     print(
-        f"4. Encoding {len(clean_smiles):,} molecules into {vae.latent_dim}D PCA space..."
+        f"4. Encoding {len(clean_selfies):,} molecules into {vae.latent_dim}D PCA space..."
     )
-    z_pool = vae.encode(clean_smiles, batch_size=args.batch_size).astype(np.float32)
+    z_pool = np.empty((len(clean_selfies), vae.latent_dim), dtype=np.float32)
+    for start in range(0, len(clean_selfies), _ENCODE_CHUNK_SIZE):
+        end = min(start + _ENCODE_CHUNK_SIZE, len(clean_selfies))
+        z_pool[start:end] = vae.encode_selfies(
+            clean_selfies[start:end], batch_size=args.batch_size
+        ).astype(np.float32)
+    if not np.isfinite(z_pool).all():
+        raise RuntimeError("Non-finite latent vector produced while encoding init pool")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.save(args.out, z_pool)

@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -32,8 +33,6 @@ from eva.chemistry import (  # noqa: E402
     max_circles,
     morgan_generator,
 )
-
-DisableLog("rdApp.*")
 
 _PARALLEL_THRESHOLD = 1000
 
@@ -126,6 +125,18 @@ def _evaluate_smiles(
     ]
 
 
+def _saved_hit_threshold(seed_dir: Path) -> float:
+    """Read ``hit_threshold`` from ``config.json`` if present (default ``0.5``)."""
+    for candidate in (seed_dir / "config.json", seed_dir.parent / "config.json"):
+        if candidate.exists():
+            cfg = json.loads(candidate.read_text())
+            if "hit_threshold" in cfg:
+                return float(cfg["hit_threshold"])
+            if isinstance(cfg.get("run"), dict) and "hit_threshold" in cfg["run"]:
+                return float(cfg["run"]["hit_threshold"])
+    return 0.5
+
+
 def evaluate_seed_dir(
     seed_dir: Path,
     train_fps: list,
@@ -136,6 +147,15 @@ def evaluate_seed_dir(
     novel_sim_max: float = NOVELTY_SIM_THRESHOLD,
 ) -> dict[str, float | int | str]:
     """Compute Novel #Circles, normal #Circles, drug-likeness, and CMA dynamics."""
+    saved_thresh = _saved_hit_threshold(seed_dir)
+    if min_p < saved_thresh - 1e-12:
+        warnings.warn(
+            f"min_p={min_p} is below saved hit_threshold={saved_thresh} in {seed_dir}; "
+            f"candidates in [{min_p}, {saved_thresh}) were not stored in candidates.csv.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     summary = json.loads((seed_dir / "summary.json").read_text())
     cands = pd.read_csv(seed_dir / "candidates.csv")
     curve_path = seed_dir / "curve.csv"
@@ -151,10 +171,13 @@ def evaluate_seed_dir(
     smis = hits["canonical_smiles"].tolist()
     pa_raw = hits["p_active"].tolist()
     call_raw = hits["oracle_call"].tolist()
+    has_wid = "walker_id" in hits.columns
+    wid_raw = hits["walker_id"].tolist() if has_wid else [-1] * len(hits)
 
     eval_rows = _evaluate_smiles(smis, gen, pains_cat, brenk_cat)
 
-    fps, p_vals, calls, nn_sims, qeds, logps, lip_ok, pains, brenk = (
+    fps, p_vals, calls, wids, nn_sims, qeds, logps, lip_ok, pains, brenk = (
+        [],
         [],
         [],
         [],
@@ -167,43 +190,68 @@ def evaluate_seed_dir(
     )
     bulk_sim = DataStructs.BulkTanimotoSimilarity
 
-    for pa, call, row in zip(pa_raw, call_raw, eval_rows):
+    for pa, call, wid, row in zip(pa_raw, call_raw, wid_raw, eval_rows, strict=True):
         ok, fp, qed_val, logp, lipinski, is_pains, is_brenk = row
         if not ok or fp is None:
             continue
         fps.append(fp)
         p_vals.append(float(pa))
         calls.append(int(call))
-        nn_sims.append(max(bulk_sim(fp, train_fps)))
+        wids.append(int(wid))
+        nn_sims.append(max(bulk_sim(fp, train_fps)) if train_fps else 0.0)
         qeds.append(qed_val)
         logps.append(logp)
         lip_ok.append(lipinski)
         pains.append(is_pains)
         brenk.append(is_brenk)
 
-    novel_fps = [fp for fp, sim in zip(fps, nn_sims) if sim <= novel_sim_max]
+    novel_fps = [
+        fp for fp, sim in zip(fps, nn_sims, strict=True) if sim <= novel_sim_max
+    ]
     novel_08_fps = [
         fp
-        for fp, sim, pa in zip(fps, nn_sims, p_vals)
+        for fp, sim, pa in zip(fps, nn_sims, p_vals, strict=True)
         if sim <= novel_sim_max and pa >= 0.8
     ]
     novel_15k_fps = [
         fp
-        for fp, sim, c in zip(fps, nn_sims, calls)
+        for fp, sim, c in zip(fps, nn_sims, calls, strict=True)
         if sim <= novel_sim_max and c <= 15_000
     ]
     novel_50k_fps = [
         fp
-        for fp, sim, c in zip(fps, nn_sims, calls)
+        for fp, sim, c in zip(fps, nn_sims, calls, strict=True)
         if sim <= novel_sim_max and c <= 50_000
     ]
 
-    s1_hits = (
-        int((hits["walker_id"] == -1).sum())
-        if "walker_id" in hits.columns
-        else len(fps)
+    s1_hits = sum(1 for w in wids if w == -1) if has_wid else len(fps)
+    s2_hits = sum(1 for w in wids if w >= 0) if has_wid else 0
+    use_cached_06 = bool(np.isclose(min_p, 0.6)) and len(fps) == len(hits)
+    use_cached_novel_06 = (
+        use_cached_06
+        and bool(train_fps)
+        and bool(np.isclose(novel_sim_max, NOVELTY_SIM_THRESHOLD))
     )
-    s2_hits = int((hits["walker_id"] >= 0).sum()) if "walker_id" in hits.columns else 0
+    nov_circles = (
+        int(summary["novel_circles_06"])
+        if use_cached_novel_06 and "novel_circles_06" in summary
+        else max_circles(novel_fps)
+    )
+    nov_circles_08 = (
+        int(summary["novel_circles_08"])
+        if use_cached_novel_06 and "novel_circles_08" in summary
+        else max_circles(novel_08_fps)
+    )
+    all_circles = (
+        int(summary["n_circles_max_06"])
+        if use_cached_06 and "n_circles_max_06" in summary
+        else max_circles(fps)
+    )
+    all_circles_greedy = (
+        int(summary["n_circles_06"])
+        if use_cached_06 and "n_circles_06" in summary
+        else len(greedy_circle_indices(fps))
+    )
     if len(walkers):
         dup_rate = (
             100.0
@@ -228,14 +276,12 @@ def evaluate_seed_dir(
         "novel_hits_06": len(novel_fps),
         "s1_hits": s1_hits,
         "s2_hits": s2_hits,
-        "nov_circles": max_circles(novel_fps),
-        "nov_circles_08": max_circles(novel_08_fps),
+        "nov_circles": nov_circles,
+        "nov_circles_08": nov_circles_08,
         "nov_c15k": max_circles(novel_15k_fps),
         "nov_c50k": max_circles(novel_50k_fps),
-        "all_circles": int(summary.get("n_circles_max_06", max_circles(fps))),
-        "all_circles_greedy": int(
-            summary.get("n_circles_06", len(greedy_circle_indices(fps)))
-        ),
+        "all_circles": all_circles,
+        "all_circles_greedy": all_circles_greedy,
         "qed_med": float(np.median(qeds)) if qeds else 0.0,
         "logp_med": float(np.median(logps)) if logps else 0.0,
         "lip_pct": 100.0 * float(np.mean(lip_ok)) if lip_ok else 0.0,
@@ -257,10 +303,12 @@ def evaluate_seed_dir(
     }
 
 
-def main() -> None:
-    """Evaluate one run directory (single seed or seed_* subdirectories)."""
+def main(argv: list[str] | None = None) -> None:
+    """Evaluate one or more run directories (single seed or ``seed_*`` subdirectories)."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_dir", type=Path, help="Path to results/<run_name>")
+    parser.add_argument(
+        "run_dirs", nargs="+", type=Path, help="Path(s) to results/<run_name>"
+    )
     parser.add_argument(
         "--train-csv",
         type=Path,
@@ -268,40 +316,44 @@ def main() -> None:
     )
     parser.add_argument("--min-p", type=float, default=0.6)
     parser.add_argument("--novel-sim-max", type=float, default=NOVELTY_SIM_THRESHOLD)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     gen = morgan_generator()
     train_fps = load_training_active_fps(args.train_csv)
     pains_cat = _build_filter(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
     brenk_cat = _build_filter(FilterCatalog.FilterCatalogParams.FilterCatalogs.BRENK)
-
-    if (args.run_dir / "summary.json").exists():
-        seed_dirs = [args.run_dir]
-    else:
-        seed_dirs = sorted(p.parent for p in args.run_dir.glob("seed_*/summary.json"))
-    if not seed_dirs:
-        raise SystemExit(f"No completed summary.json found under {args.run_dir}")
-
-    rows = [
-        evaluate_seed_dir(
-            d,
-            train_fps,
-            gen,
-            pains_cat,
-            brenk_cat,
-            min_p=args.min_p,
-            novel_sim_max=args.novel_sim_max,
-        )
-        for d in seed_dirs
-    ]
-    df = pd.DataFrame(rows)
     pd.set_option("display.max_columns", None)
     pd.set_option("display.width", 260)
-    print(df.round(2).to_string(index=False))
-    if len(df) > 1:
-        num = df.drop(columns=["seed"]).mean()
-        print("\nMean across seeds:")
-        print(num.round(2).to_string())
+
+    for idx, run_dir in enumerate(args.run_dirs):
+        if (run_dir / "summary.json").exists():
+            seed_dirs = [run_dir]
+        else:
+            seed_dirs = sorted(p.parent for p in run_dir.glob("seed_*/summary.json"))
+        if not seed_dirs:
+            raise SystemExit(f"No completed summary.json found under {run_dir}")
+
+        if len(args.run_dirs) > 1:
+            prefix = "\n" if idx > 0 else ""
+            print(f"{prefix}=== {run_dir} ===")
+        rows = [
+            evaluate_seed_dir(
+                d,
+                train_fps,
+                gen,
+                pains_cat,
+                brenk_cat,
+                min_p=args.min_p,
+                novel_sim_max=args.novel_sim_max,
+            )
+            for d in seed_dirs
+        ]
+        df = pd.DataFrame(rows)
+        print(df.round(2).to_string(index=False))
+        if len(df) > 1:
+            num = df.drop(columns=["seed"]).mean()
+            print("\nMean across seeds:")
+            print(num.round(2).to_string())
 
 
 if __name__ == "__main__":

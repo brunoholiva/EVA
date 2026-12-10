@@ -1,7 +1,7 @@
 """Fit an oracle-free whitened PCA on 100k ChEMBL (GuacaMol) drug-like molecules.
 
 Downloads the official GuacaMol (ChEMBL 24) training corpus, excludes all
-molecules present in the GNEtolC oracle training set (0.0% overlap), verifies
+molecules present in the oracle training set (0.0% overlap), verifies
 ChemBed SELFIES vocabulary compatibility, encodes 100,000 molecules into
 ChemBed's 256D latent space, and fits ``PCA(n_components=0.99, whiten=True)``.
 
@@ -20,46 +20,24 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import joblib
-import numpy as np
-import selfies as sf
-from chembed import mol_utils
-from sklearn.decomposition import PCA
-from tqdm import tqdm
+import joblib  # noqa: E402
+import numpy as np  # noqa: E402
+from sklearn.decomposition import PCA  # noqa: E402
 
-from eva.chemistry import (
-    canonicalize_smiles,
+from eva.chemistry import (  # noqa: E402
     load_forbidden_smiles,
     load_guacamol_smiles,
+    select_clean_chembl,
 )
-from eva.vae import MAX_SELFIES_TOKENS, ChemBedVAE
-
-
-def _to_clean_selfies(
-    smiles: str, vocab_set: set[str], forbidden_canonical: set[str]
-) -> tuple[str, str] | None:
-    """Standardize, canonicalize, exclude GNEtolC overlap, and convert to SELFIES."""
-    try:
-        std_smi = mol_utils.standardize_smiles(smiles)
-        if not std_smi:
-            return None
-        can_smi = canonicalize_smiles(std_smi)
-        if not can_smi or can_smi in forbidden_canonical:
-            return None
-        s = sf.encoder(can_smi)
-        if not s or s.count("[") > MAX_SELFIES_TOKENS:
-            return None
-        if not all(tok in vocab_set for tok in sf.split_selfies(s)):
-            return None
-        return can_smi, s
-    except Exception:
-        return None
+from eva.vae import MAX_SELFIES_TOKENS, ChemBedVAE  # noqa: E402
 
 
 def main() -> None:
-    """Download GuacaMol ChEMBL molecules, exclude GNEtolC overlaps, and fit whitened PCA."""
+    """Download GuacaMol ChEMBL molecules, exclude training overlaps, and fit whitened PCA."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--n-samples", type=int, default=100_000)
     p.add_argument("--variance", type=float, default=0.99)
@@ -75,9 +53,9 @@ def main() -> None:
     args = p.parse_args()
 
     t0 = time.perf_counter()
-    print("1. Loading GNEtolC oracle training set to build strict exclusion set...")
+    print("1. Loading oracle training set to build strict exclusion set...")
     forbidden = load_forbidden_smiles(args.oracle_csv)
-    print(f"   Excluded canonical/raw GNEtolC SMILES: {len(forbidden):,}")
+    print(f"   Excluded canonical/raw training SMILES: {len(forbidden):,}")
 
     print("2. Loading official GuacaMol (ChEMBL 24) training SMILES from HF Hub...")
     chembl_lines = load_guacamol_smiles()
@@ -85,45 +63,28 @@ def main() -> None:
 
     print(f"3. Loading ChemBed VAE on {args.device}...")
     vae = ChemBedVAE(device=args.device, pca_path=None)
-    vocab_set = vae.vocab
-
-    rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(len(chembl_lines))
-
-    clean_selfies: list[str] = []
-    seen_canonical: set[str] = set()
-    n_overlap = 0
-    n_skipped = 0
 
     print(
         f"4. Selecting {args.n_samples:,} standardized, non-overlapping ChEMBL molecules..."
     )
-    with tqdm(total=args.n_samples, desc="Filtering ChEMBL", unit="mol") as pbar:
-        for idx in perm:
-            if len(clean_selfies) >= args.n_samples:
-                break
-            raw_smi = chembl_lines[int(idx)]
-            if raw_smi in forbidden:
-                n_overlap += 1
-                continue
-            res = _to_clean_selfies(raw_smi, vocab_set, forbidden)
-            if res is None:
-                n_skipped += 1
-                continue
-            can_smi, s = res
-            if can_smi in seen_canonical:
-                continue
-            seen_canonical.add(can_smi)
-            clean_selfies.append(s)
-            pbar.update(1)
-
+    _, clean_selfies, n_overlap, n_skipped = select_clean_chembl(
+        chembl_lines,
+        vae.vocab,
+        forbidden,
+        n_samples=args.n_samples,
+        seed=args.seed,
+        max_tokens=MAX_SELFIES_TOKENS,
+        desc="Filtering ChEMBL",
+    )
     print(
         f"   Selected {len(clean_selfies):,} unique ChEMBL molecules "
-        f"(excluded GNEtolC overlaps={n_overlap:,}, skipped={n_skipped:,})."
+        f"(excluded training overlaps={n_overlap:,}, skipped={n_skipped:,})."
     )
 
     print("5. Encoding molecules into ChemBed 256D latent space...")
     embeddings = vae.encode_selfies(clean_selfies, batch_size=args.batch_size)
+    if not np.isfinite(embeddings).all():
+        raise RuntimeError("Non-finite embedding produced while encoding ChEMBL corpus")
 
     print(f"6. Fitting whitened PCA (variance={args.variance})...")
     pca = PCA(n_components=args.variance, whiten=True, random_state=args.seed)
