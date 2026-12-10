@@ -1,6 +1,6 @@
 [meta]
-name = "eva_dd_cma_minstd"
-description = "Two-stage unlabeled ChEMBL screen + 5-walker dd-CMA-ES with margin floor (Config 29)"
+name = "eva_unwhitened_taboo_s1_ucb_dd_cma"
+description = "Two-stage demand-driven RBF-UCB ChEMBL screen + 5-walker dd-CMA-ES with unwhitened summit taboo"
 
 [cma]
 n_populations = 5
@@ -12,9 +12,13 @@ stagnation_tol = 0.01
 resample_duplicates = 2
 max_norm = 11.5
 norm_penalty_alpha = 0.05
-init_pool_path = "data/chembl_init_pool.npy"
-screen_budget = 15000
-screen_min_dist = 5.0
+init_pool_path = "data/chembl_init_pool_100k.npy"
+screen_budget = 5000
+rescreen_budget = 2500
+screen_min_dist = 7.5
+seed_min_score = 0.30
+active_screen = true
+ucb_beta = 0.50
 
 [cma.opts]
 CMA_diagonal_decoding = 1
@@ -33,4 +37,4 @@ hit_threshold = 0.5
 save_all = false
 seed = 1
 output_dir = "results"
-run_name = "29_pca_chembl_screen_cma_dd_minstd"
+run_name = "EVA"

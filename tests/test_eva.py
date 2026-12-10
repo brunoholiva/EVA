@@ -17,7 +17,13 @@ from eva.chemistry import (
     morgan_generator,
 )
 from eva.config import CMAConfig, Config, RunConfig
-from eva.oracle import INVALID_OBJECTIVE, MinimolFeaturizer, Oracle, _resolve_device
+from eva.oracle import (
+    INVALID_OBJECTIVE,
+    MinimolFeaturizer,
+    Oracle,
+    _onnx_providers,
+    _resolve_device,
+)
 from eva.search import run_search
 from eva.solvers import CMAWalker, MultiCMA, NaiveSolver, build_solver
 from eva.tracking import (
@@ -47,9 +53,13 @@ def test_config_loads_repo_toml() -> None:
     assert cfg.cma.resample_duplicates == 2
     assert cfg.cma.max_norm == 11.5
     assert cfg.cma.norm_penalty_alpha == 0.05
-    assert cfg.cma.init_pool_path == "data/chembl_init_pool.npy"
-    assert cfg.cma.screen_budget == 15_000
-    assert cfg.cma.screen_min_dist == 5.0
+    assert cfg.cma.init_pool_path == "data/chembl_init_pool_100k.npy"
+    assert cfg.cma.screen_budget == 5_000
+    assert cfg.cma.rescreen_budget == 2_500
+    assert cfg.cma.screen_min_dist == 7.5
+    assert cfg.cma.seed_min_score == 0.30
+    assert cfg.cma.active_screen is True
+    assert cfg.cma.ucb_beta == 0.50
     assert cfg.cma.opts == {"CMA_diagonal_decoding": 1, "minstd": 0.22}
     assert cfg.models.pca_path == "data/pca_chembl.joblib"
     assert cfg.run.solver == "pycma"
@@ -81,6 +91,10 @@ def test_config_opts_and_validation(tmp_path) -> None:
         CMAConfig(norm_penalty_alpha=-0.1)
     with pytest.raises(ValueError, match="init_pool_path"):
         CMAConfig(screen_budget=10, init_pool_path="")
+    with pytest.raises(ValueError, match="seed_min_score"):
+        CMAConfig(seed_min_score=-0.05)
+    with pytest.raises(ValueError, match="seed_min_score"):
+        CMAConfig(seed_min_score=1.05)
     with pytest.raises(ValueError, match="CMA_mirrors"):
         CMAConfig(resample_duplicates=2, opts={"CMA_mirrors": True})
     # Explicitly allowed when resample_duplicates == 0 or CMA_mirrormethod == 0
@@ -157,6 +171,8 @@ def test_circle_metrics_and_novelty_filtering() -> None:
 
 
 def test_minimol_featurizer() -> None:
+    assert _onnx_providers("cpu") == ["CPUExecutionProvider"]
+
     feat = MinimolFeaturizer()
     assert feat.transform([]).shape == (0, 512)
     assert feat._model is None
@@ -164,6 +180,12 @@ def test_minimol_featurizer() -> None:
     assert out.shape == (2, 512)
     assert out.dtype == np.float32
     assert np.isfinite(out).all()
+
+    feat_cpu = MinimolFeaturizer(device="cpu")
+    out_cpu = feat_cpu.transform(["CCO", "c1ccccc1"])
+    assert feat_cpu._model is not None
+    assert feat_cpu._model.session.get_providers() == ["CPUExecutionProvider"]
+    assert np.allclose(out, out_cpu, atol=1e-5)
 
     # Fallback path when a degenerate SMILES fails graph construction
     mixed = feat.transform(["CCO", "not-a-valid-smiles", "c1ccccc1"])
@@ -250,7 +272,7 @@ def test_cma_walker_and_solvers() -> None:
         w.tell(z, -np.sum((z - target) ** 2, axis=1))
     assert float(np.linalg.norm(w.mean - target)) < 0.25 * d0
 
-    with pytest.raises(ValueError, match="cma.opts"):
+    with pytest.raises(ValueError, match=r"cma\.opts"):
         CMAWalker(0, 4, CMAConfig(opts={"popsize": 10}), 1, 2)
 
     mc = MultiCMA(dim=8, cfg=CMAConfig(n_populations=3, popsize=6), seed=42)
@@ -545,9 +567,112 @@ def test_two_stage_screen_cma(tmp_path) -> None:
         show_progress=False,
     )
     assert summary["screen_calls"] == 10
+    assert summary["screen_waves"] == 1
     assert summary["screen_seeds_queued"] >= 2
     assert summary["oracle_calls"] == 26
     walkers = pd.read_csv(tmp_path / "run_screen" / "walkers.csv")
+    assert (
+        int(walkers["oracle_calls"].sum()) + summary["screen_calls"]
+        == summary["oracle_calls"]
+    )
+
+
+def test_demand_driven_multiwave_rescreening(tmp_path) -> None:
+    # 18 distinct 4D pool vectors; sum(z) > 2.0 encodes warm basins, <= 2.0 cold
+    pool = np.zeros((18, 4), dtype=np.float32)
+    for i in range(18):
+        val = 1.0 if i % 6 == 0 else -0.5 - 0.05 * i
+        pool[i] = np.array([val, val + 0.01 * i, -0.1 * i, 0.05 * i], dtype=np.float32)
+    pool_path = tmp_path / "multiwave_pool.npy"
+    np.save(pool_path, pool)
+
+    cfg = CMAConfig(
+        n_populations=2,
+        popsize=3,
+        sigma0=0.2,
+        stagnation_steps=2,
+        stagnation_tol=0.01,
+        init_pool_path=str(pool_path),
+        screen_budget=6,
+        screen_min_dist=0.05,
+        seed_min_score=0.60,
+    )
+
+    # Verify sample_screen_batch draws strictly without replacement across waves
+    mc_check = MultiCMA(dim=4, cfg=cfg, seed=11)
+    b1 = mc_check.screener.sample_screen_batch(6)
+    b2 = mc_check.screener.sample_screen_batch(6)
+    b3 = mc_check.screener.sample_screen_batch(6)
+    assert mc_check.screener.has_unscreened_pool is False
+    assert len(mc_check.screener.sample_screen_batch(6)) == 0
+    stacked = np.vstack([b1, b2, b3])
+    assert len(np.unique(np.round(stacked, 5), axis=0)) == 18
+
+    # Verify non-restarting walker is preserved during a demand-driven refill
+    mc_live = MultiCMA(dim=4, cfg=cfg, seed=12)
+    mc_live.screener.set_seed_queue(
+        [(pool[0], 0.85), (pool[6], 0.80), (pool[1], 0.10)], reinit_all=True
+    )
+    z_step, _ = mc_live.ask()
+    # Walker 0 improves with non-flat scores; Walker 1 stays below seed_score -> pending restart
+    mc_live.tell(z_step, np.array([0.70, 0.82, 0.92, 0.05, 0.10, 0.15]))
+    z_step2, _ = mc_live.ask()
+    mc_live.tell(z_step2, np.array([0.75, 0.88, 0.98, 0.05, 0.10, 0.15]))
+    assert mc_live.walkers[0].steps_since_restart == 2
+    assert mc_live.walkers[1].pending_restart is True
+    assert mc_live.walkers[1].restarts == 0
+    assert mc_live.walkers[1].steps_since_restart == 2
+    assert mc_live.screener.needs_rescreen is True
+    w0_mean_before = mc_live.walkers[0].mean.copy()
+    mc_live.screener.set_seed_queue(
+        [(pool[12], 0.88), (pool[1], 0.10)], reinit_all=False
+    )
+    assert mc_live.screener.needs_rescreen is False
+    assert mc_live.walkers[0].steps_since_restart == 2
+    assert mc_live.walkers[1].restarts == 1
+    assert mc_live.walkers[1].steps_since_restart == 0
+    assert np.allclose(mc_live.walkers[0].mean, w0_mean_before)
+    assert np.allclose(mc_live.walkers[1].mean, pool[12])
+
+    # End-to-end run_search: Wave 1 (6 calls) + CMA + Wave 2 (6 calls) + CMA + endgame (<12 left)
+    solver = build_solver("pycma", dim=4, cfg=cfg, seed=21)
+    uniq = [0]
+
+    def decode_unique(z: np.ndarray) -> list[str | None]:
+        out: list[str | None] = []
+        for row in z:
+            uniq[0] += 1
+            ring = "c1ccccc1" if uniq[0] % 2 == 0 else "c1ccncc1"
+            base = 35 if float(row[0]) > 0.5 else 2
+            # Encode unique alkyl chain length offset gently or branched carbon
+            k = uniq[0]
+            tail = "C" * (k // 10 + 1) + ("(C)" * (k % 10))
+            out.append("O" * base + tail + ring)
+        return out
+
+    oracle = Oracle(
+        _LengthFeaturizer(),
+        lambda X: np.clip(
+            0.01 * X[:, 0] + np.where(X[:, 0] >= 35, 0.45, 0.05), 0.0, 0.99
+        ),
+    )
+    summary, _ = run_search(
+        solver=solver,
+        decode_fn=decode_unique,
+        oracle=oracle,
+        output_dir=tmp_path / "run_multiwave",
+        solver_name="pycma",
+        seed=21,
+        oracle_budget=42,
+        screen_budget=6,
+        screen_min_dist=0.05,
+        seed_min_score=0.60,
+        show_progress=False,
+    )
+    assert summary["screen_waves"] >= 2
+    assert summary["screen_calls"] == 6 * summary["screen_waves"]
+    assert summary["oracle_calls"] == 42
+    walkers = pd.read_csv(tmp_path / "run_multiwave" / "walkers.csv")
     assert (
         int(walkers["oracle_calls"].sum()) + summary["screen_calls"]
         == summary["oracle_calls"]
@@ -597,3 +722,457 @@ def test_stagnation_tol_and_dd_cma_diagnostics() -> None:
         float(np.max(w_diag._es.sm.D) / np.min(w_diag._es.sm.D)),
     )
     assert np.isclose(w_diag.axis_ratio, expected_ar)
+
+
+def test_config_rejects_unknown_sections_and_keys(tmp_path) -> None:
+    bad_cma = tmp_path / "bad_cma.toml"
+    bad_cma.write_text("[cma]\nstagnation_step = 30\n")
+    with pytest.raises(ValueError, match="Unknown key"):
+        Config.from_toml(bad_cma)
+
+    bad_top = tmp_path / "bad_top.toml"
+    bad_top.write_text("[cam]\npopsize = 18\n")
+    with pytest.raises(ValueError, match="Unknown top-level TOML section"):
+        Config.from_toml(bad_top)
+
+
+def test_oracle_nonfinite_prediction_and_cached_p_active() -> None:
+    fail_once = [True]
+
+    def flaky_predict(X: np.ndarray) -> np.ndarray:
+        out = np.clip(0.2 * X[:, 0], 0.0, 0.9)
+        if fail_once[0] and len(out) >= 2:
+            fail_once[0] = False
+            out[1] = np.nan
+        return out
+
+    oracle = Oracle(_LengthFeaturizer(), flaky_predict)
+    b1 = oracle.score(["CCO", "c1ccccc1", "CCO", None])
+    assert b1.canonical == ["CCO", None, "CCO", None]
+    assert b1.oracle_mask.tolist() == [True, False, False, False]
+    assert b1.n_oracle_calls == 1
+    assert b1.n_valid == 2
+    assert b1.n_duplicates == 1
+    assert "c1ccccc1" not in oracle.seen
+    assert "c1ccccc1" not in oracle.scores
+    assert np.isclose(b1.p_active[0], 0.6)
+    assert np.isnan(b1.p_active[1])
+    assert np.isclose(b1.p_active[2], 0.6)
+    assert np.isnan(b1.p_active[3])
+
+    # Re-evaluating c1ccccc1 succeeds cleanly once predictor returns finite score
+    b2 = oracle.score(["c1ccccc1"])
+    assert b2.n_oracle_calls == 1
+    assert np.isclose(b2.p_active[0], 0.9)
+
+
+def test_score_capped_topup_and_search_tell_on_featurizer_failure(tmp_path) -> None:
+    class _SelectiveFailFeaturizer:
+        def transform(self, smiles: list[str]) -> np.ndarray:
+            rows = []
+            for s in smiles:
+                if s.startswith("Br"):
+                    rows.append([np.nan])
+                else:
+                    rows.append([float(len(s))])
+            return np.array(rows, dtype=np.float32)
+
+    oracle = Oracle(
+        _SelectiveFailFeaturizer(),
+        lambda X: np.clip(0.05 * X[:, 0], 0.0, 0.95),
+    )
+    # 2 budget left; 1st novel fails featurization -> 3rd novel automatically tops up to 2 calls
+    capped = oracle.score_capped(["Brc1ccccc1", "CCO", "c1ccccc1", "Cc1ccccc1"], 2)
+    assert capped.n_oracle_calls == 2
+    assert capped.included_mask.tolist() == [True, True, True, False]
+    assert capped.has_excluded is True
+
+    # In run_search: when a capped batch has featurizer failures leaving budget > 0 after
+    # exhausting all batch proposals, solver.tell() must still be called (no double ask)
+    step_idx = [0]
+
+    def decode_with_cap_failures(z: np.ndarray) -> list[str | None]:
+        step_idx[0] += 1
+        out: list[str | None] = []
+        for i in range(len(z)):
+            if step_idx[0] == 2 and i < len(z) - 1:
+                out.append("Br" + "C" * (i + 1) + "c1ccccc1")
+            else:
+                out.append("C" * (step_idx[0] * 10 + i + 1) + "c1ccccc1")
+        return out
+
+    cfg = CMAConfig(n_populations=1, popsize=4, sigma0=0.3, max_norm=5.0)
+    solver = build_solver("pycma", dim=4, cfg=cfg, seed=3)
+    summary, _ = run_search(
+        solver=solver,
+        decode_fn=decode_with_cap_failures,
+        oracle=Oracle(
+            _SelectiveFailFeaturizer(),
+            lambda X: np.clip(0.02 * X[:, 0], 0.0, 0.95),
+        ),
+        output_dir=tmp_path / "cap_fail_run",
+        solver_name="pycma",
+        seed=3,
+        oracle_budget=6,  # step 1 charges 4; step 2 has remaining=2, 3 fail + 1 succeeds -> step 3 finishes
+        show_progress=False,
+    )
+    assert summary["oracle_calls"] == 6
+    assert summary["stopped_on"] == "oracle_budget"
+    assert solver.walkers[0].steps >= 2
+
+
+def test_cma_walker_none_and_vector_bounds() -> None:
+    w_hi = CMAWalker(
+        0,
+        4,
+        CMAConfig(popsize=6, init_std=5.0, opts={"bounds": [None, 1.0]}),
+        init_seed=1,
+        es_seed=2,
+    )
+    assert np.all(w_hi.mean <= 1.0)
+
+    lo_vec = [-1.0, -2.0, -3.0, -4.0]
+    hi_vec = [1.0, 2.0, 3.0, 4.0]
+    w_vec = CMAWalker(
+        0,
+        4,
+        CMAConfig(popsize=6, init_std=10.0, opts={"bounds": [lo_vec, hi_vec]}),
+        init_seed=3,
+        es_seed=4,
+    )
+    assert np.all(w_vec.mean >= np.array(lo_vec))
+    assert np.all(w_vec.mean <= np.array(hi_vec))
+
+
+def test_vae_encode_invalid_and_oov_return_nan(monkeypatch) -> None:
+    import torch
+    from sklearn.decomposition import PCA
+
+    import eva.vae as vae_mod
+
+    pca = PCA(n_components=3, whiten=True, random_state=0)
+    pca.fit(np.random.default_rng(0).normal(loc=2.0, scale=1.0, size=(30, 6)))
+
+    vae_obj = object.__new__(vae_mod.ChemBedVAE)
+    vae_obj.device = torch.device("cpu")
+    vae_obj._vae = object()
+    vae_obj.raw_latent_dim = 6
+    vae_obj._pca = pca
+    vae_obj.latent_dim = 3
+
+    def fake_encode(smiles_list: list[str], _vae, batch_size: int = 256):
+        if any("Si" in s for s in smiles_list):
+            raise KeyError("OOV token [Si]")
+        arr = np.tile(np.arange(6, dtype=np.float32), (len(smiles_list), 1))
+        return torch.from_numpy(arr).unsqueeze(1)
+
+    monkeypatch.setattr(vae_mod.enc, "encode_multiple_smiles", fake_encode)
+
+    res = vae_obj.encode(["CCO", "not_a_smiles", "C[Si](C)(C)C", "c1ccccc1"])
+    assert res.shape == (4, 3)
+    assert np.isfinite(res[0]).all()
+    assert np.isnan(res[1]).all()
+    assert np.isnan(res[2]).all()
+    assert np.allclose(res[0], res[3])
+
+
+def test_active_surrogate_screening(tmp_path) -> None:
+    with pytest.raises(ValueError, match="rescreen_budget"):
+        CMAConfig(rescreen_budget=-1)
+    with pytest.raises(ValueError, match="ucb_beta"):
+        CMAConfig(ucb_beta=-0.1)
+    with pytest.raises(ValueError, match="init_pool_path"):
+        CMAConfig(active_screen=True, init_pool_path="")
+
+    # Synthetic 8D pool with two warm Gaussian islands and 90% cold background:
+    # Wave 1 (medoids) + Wave 2 (RBF-UCB) must strongly enrich warm points over random
+    rng = np.random.default_rng(0)
+    c1 = np.full(8, 4.0)
+    c2 = np.full(8, -4.0)
+    cold = rng.normal(0.0, 2.5, size=(270, 8))
+    warm1 = c1 + rng.normal(0.0, 0.35, size=(15, 8))
+    warm2 = c2 + rng.normal(0.0, 0.35, size=(15, 8))
+    pool = np.vstack([cold, warm1, warm2]).astype(np.float32)
+    pool_path = tmp_path / "active_pool.npy"
+    np.save(pool_path, pool)
+
+    def true_score(z_arr: np.ndarray) -> np.ndarray:
+        d1 = np.linalg.norm(z_arr - c1, axis=1)
+        d2 = np.linalg.norm(z_arr - c2, axis=1)
+        return np.where(np.minimum(d1, d2) < 1.8, 0.80, 0.02)
+
+    cfg = CMAConfig(
+        n_populations=2,
+        popsize=4,
+        sigma0=0.25,
+        stagnation_steps=2,
+        init_pool_path=str(pool_path),
+        screen_budget=60,
+        rescreen_budget=25,
+        screen_min_dist=0.5,
+        seed_min_score=0.50,
+        active_screen=True,
+        ucb_beta=0.5,
+    )
+    mc = MultiCMA(dim=8, cfg=cfg, seed=7, latent_scales=np.linspace(1.0, 2.0, 8))
+    w1 = mc.screener.sample_screen_batch(60)
+    assert w1.shape == (60, 8)
+    mc.screener.record_screen_observations(w1, true_score(w1))
+    mc.screener.set_seed_queue([(w1[0], 0.85), (w1[1], 0.80)], reinit_all=True)
+    z_step, _ = mc.ask()
+    mc.tell(
+        z_step, np.full(len(z_step), 0.95), novel_mask=np.ones(len(z_step), dtype=bool)
+    )
+    # Stage 2 walker steps do not append to Stage 1 surrogate history
+    assert len(mc.screener.obs_z) == 60
+    w2 = mc.screener.sample_screen_batch(25)
+    assert w2.shape == (25, 8)
+    # Wave 2 picks must also respect min_dist=0.5 against already-popped seeds
+    for popped in mc.screener.popped_seeds:
+        assert float(np.min(np.linalg.norm(w2 - popped, axis=1))) >= 0.5 - 1e-9
+    # Wave 2 active UCB must pull far more warm points than 10% random base rate (~2.5)
+    assert int((true_score(w2) >= 0.50).sum()) >= 8
+
+    # End-to-end run_search integration verifying Wave 1 = 12 calls + Wave 2 = 6 calls (rescreen_budget)
+    from dataclasses import replace
+
+    uniq = [0]
+
+    def decode_fn(z_arr: np.ndarray) -> list[str | None]:
+        out: list[str | None] = []
+        sc = true_score(z_arr)
+        for val in sc:
+            uniq[0] += 1
+            k = uniq[0]
+            tail = "C" * (k // 10 + 1) + ("(C)" * (k % 10))
+            prefix = "O" * 35 if val >= 0.50 else "O" * 2
+            out.append(prefix + tail + "c1ccccc1")
+        return out
+
+    oracle = Oracle(
+        _LengthFeaturizer(),
+        lambda X: np.where(X[:, 0] >= 35, 0.80, 0.05),
+    )
+    e2e_cfg = replace(cfg, screen_budget=12, rescreen_budget=6)
+    solver = build_solver("pycma", dim=8, cfg=e2e_cfg, seed=9)
+    summary, _ = run_search(
+        solver=solver,
+        decode_fn=decode_fn,
+        oracle=oracle,
+        output_dir=tmp_path / "run_active",
+        solver_name="pycma",
+        seed=9,
+        oracle_budget=48,
+        cma_cfg=e2e_cfg,
+        show_progress=False,
+    )
+    assert summary["oracle_calls"] == 48
+    assert summary["screen_waves"] >= 2
+    assert summary["screen_calls"] == 12 + 6 * (summary["screen_waves"] - 1)
+
+
+def test_store_dedup_tracker_exception_close_and_csv_validation(tmp_path) -> None:
+    from eva.chemistry import read_activity_csv
+    from eva.oracle import predict_p_active
+    from eva.tracking import RunTracker
+
+    store = CandidateStore(hit_threshold=0.75)
+    store.add("CCO", 0.55, walker_id=0, step=0, oracle_call=1)
+    store.add("CCO", 0.55, walker_id=0, step=1, oracle_call=2)
+    assert store.n_hits_05 == 1
+    assert len(store) == 0
+
+    err_dir = tmp_path / "err_tracker"
+    with (
+        pytest.raises(ValueError, match="abort"),
+        RunTracker(
+            err_dir,
+            solver_name="pycma",
+            seed=1,
+            oracle_budget=10,
+            save_all=True,
+            show_progress=False,
+        ) as tr,
+    ):
+        tr.record_attempt("CCO", charged=True, p_active=0.7, walker_id=0, step=0)
+        raise ValueError("abort")
+    assert tr._f_curve.closed
+    assert tr._f_all is not None and tr._f_all.closed
+    assert not (err_dir / "summary.json").exists()
+
+    class _DummyModel:
+        n_features_in_ = 2
+        show_progress_bar = True
+
+        def predict_proba(self, X: np.ndarray) -> np.ndarray:
+            assert self.show_progress_bar is False
+            return np.column_stack([1.0 - X[:, 0], X[:, 0]])
+
+    model = _DummyModel()
+    preds = predict_p_active(np.array([[0.2, 1.0], [0.8, 2.0]]), model)  # type: ignore[arg-type]
+    assert np.allclose(preds, [0.2, 0.8])
+    assert model.show_progress_bar is False
+
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_text("foo,bar\n1,2\n")
+    with pytest.raises(ValueError, match="No SMILES column"):
+        read_activity_csv(bad_csv)
+
+
+def test_unwhitened_spacing_and_summit_taboo() -> None:
+    from eva.search import _select_spaced_seeds
+
+    # 1. _select_spaced_seeds measures distance in z * latent_scales while returning whitened z
+    scales = np.array([10.0, 0.1, 1.0, 1.0])
+    z_a = np.array([0.0, 0.0, 0.0, 0.0])
+    z_b = np.array(
+        [0.0, 8.0, 0.0, 0.0]
+    )  # whitened d=8.0, but unwhitened d=0.8 (noise axis!)
+    z_c = np.array(
+        [0.8, 0.0, 0.0, 0.0]
+    )  # whitened d=0.8, but unwhitened d=8.0 (major PC!)
+    picked = _select_spaced_seeds(
+        [z_a, z_b, z_c], [0.9, 0.8, 0.7], min_dist=5.0, latent_scales=scales
+    )
+    assert len(picked) == 2
+    assert np.allclose(picked[0][0], z_a)
+    assert np.allclose(picked[1][0], z_c)
+
+    # 2. Converged walker summit taboo prunes nearby queued flank seeds on restart
+    cfg = CMAConfig(
+        n_populations=2,
+        popsize=6,
+        sigma0=0.2,
+        stagnation_steps=1,
+        stagnation_tol=0.05,
+        screen_min_dist=5.0,
+        seed_min_score=0.30,
+    )
+    solver = MultiCMA(
+        dim=4, cfg=cfg, seed=7, latent_scales=np.array([2.0, 2.0, 2.0, 2.0])
+    )
+    # Seed 0 at origin, Seed 1 far away, Seed 2 at [3.0,0,0,0] (clears origin: d_unw=6.0>=5.0,
+    # but collides once Walker 0 climbs to ~[0.67,0,0,0]: d_unw=4.67<5.0), Seed 3 cold (<0.30)
+    solver.screener.set_seed_queue(
+        [
+            (np.array([0.0, 0.0, 0.0, 0.0]), 0.90),
+            (np.array([0.0, 10.0, 0.0, 0.0]), 0.85),
+            (np.array([3.0, 0.0, 0.0, 0.0]), 0.80),
+            (np.array([-10.0, -10.0, 0.0, 0.0]), 0.10),
+        ],
+        reinit_all=True,
+    )
+    assert len(solver.screener.popped_seeds) == 2
+
+    # Drive Walker 0's population to [10.0, 0.0, 0.0, 0.0] on 1 stagnant step (0.50 < 0.90)
+    z1, _ = solver.ask()
+    z1[:6] = np.array([10.0, 0.0, 0.0, 0.0]) + 0.01 * z1[:6]
+    solver.walkers[0]._last_raw_z = None
+    objs = np.array(
+        [0.60, 0.58, 0.56, 0.54, 0.52, 0.50, 0.95, 0.93, 0.91, 0.4, 0.3, 0.2]
+    )
+    solver.tell(z1, objs, novel_mask=np.ones(len(z1), dtype=bool))
+
+    # Converged summit [10,0,0,0] is recorded separately from popped_seeds, prunes flank
+    # seed [3.0,0,0,0] if colliding, and exposes cold seed (0.10 < 0.30) -> needs_rescreen
+    assert len(solver.screener.converged_summits_buffer) >= 1
+    assert len(solver.screener.popped_seeds) == 2
+    assert solver.screener.needs_rescreen is True
+
+
+def test_tier1_vae_decode_and_parallel_minimol_bit_exactness() -> None:
+    import types
+
+    import torch
+    from chembed import decode as chembed_dec
+
+    from eva.oracle import _collate_minimol_graphs, _featurize_minimol_one
+    from eva.vae import ChemBedVAE
+
+    # 1. Parallel vs serial MinimolFeaturizer on CPU must be bit-for-bit identical
+    diverse_batch = [
+        "CCO",
+        "c1ccccc1",
+        "C",  # single heavy atom (0 edges)
+        "CC(=O)Oc1ccccc1C(=O)O",
+        "CN1C=NC2=C1C(=O)N(C(=O)N2C)C",
+        "COc1ccc(S(=O)(=O)Nc2ncccn2)cc1",
+        "O=C(Nc1ccc(Cl)cc1)Nc1ccc(F)cc1",
+        "CC1CCN(C(=O)c2ccc(Br)cc2)CC1",
+        "Fc1ccc(-c2nc(N3CCOCC3)nc3ccccc23)cc1",
+        "C[C@H](N)C(=O)O",
+    ] * 2  # 20 >= _MINIMOL_PARALLEL_MIN_BATCH (16)
+
+    feat_serial = MinimolFeaturizer(batch_size=7, device="cpu", n_workers=1)
+    feat_parallel = MinimolFeaturizer(batch_size=7, device="cpu", n_workers=2)
+    try:
+        x_serial = feat_serial.transform(diverse_batch)
+        x_parallel = feat_parallel.transform(diverse_batch)
+        assert np.array_equal(x_serial, x_parallel)
+
+        # Verify raw collated ONNX feed arrays match stock MinimolONNX.collate byte-for-byte
+        assert feat_serial._model is not None
+        stock_feeds = feat_serial._model.collate(
+            [feat_serial._model.featurize_one(s) for s in diverse_batch[:7]]
+        )
+        fast_items = [
+            _featurize_minimol_one(s, feat_serial._model.featurization_kwargs)
+            for s in diverse_batch[:7]
+        ]
+        assert all(it is not None for it in fast_items)
+        fast_feeds = _collate_minimol_graphs(
+            [it for it in fast_items if it is not None]
+        )
+        assert set(fast_feeds.keys()) == set(stock_feeds.keys())
+        for key in stock_feeds:
+            assert fast_feeds[key].dtype == stock_feeds[key].dtype
+            assert np.array_equal(fast_feeds[key], stock_feeds[key])
+
+        # Mixed valid + invalid batch >= 16 must isolate NaNs to invalid rows identically
+        mixed_batch = list(diverse_batch)
+        mixed_batch[3] = "not-a-valid-smiles"
+        mixed_batch[14] = "also_invalid(("
+        x_mix_serial = feat_serial.transform(mixed_batch)
+        x_mix_parallel = feat_parallel.transform(mixed_batch)
+        assert np.isnan(x_mix_parallel[3]).all()
+        assert np.isnan(x_mix_parallel[14]).all()
+        valid_rows = [i for i in range(len(mixed_batch)) if i not in (3, 14)]
+        assert np.array_equal(x_mix_serial[valid_rows], x_mix_parallel[valid_rows])
+    finally:
+        feat_parallel.close()
+
+    # 2. ChemBedVAE.decode bulk CPU token transfer + LRU cache matches stock chembed decode
+    vocab = ["<START>", "<STOP>", "[C]", "[O]", "[=C]", "[Branch1]"]
+
+    def fake_decode_inference(batch: torch.Tensor) -> torch.Tensor:
+        bsz = batch.shape[0]
+        logits = torch.full((bsz, 5, len(vocab)), -10.0)
+        for row_i in range(bsz):
+            # Alternate between ethanol ([C][C][O]<STOP>) and methanol ([C][O]<STOP>)
+            toks = (
+                [2, 2, 3, 1, 1] if float(batch[row_i, 0, 0]) >= 0.0 else [2, 3, 1, 1, 1]
+            )
+            for pos, tok in enumerate(toks):
+                logits[row_i, pos, tok] = 10.0
+        return logits
+
+    stub_vae = ChemBedVAE.__new__(ChemBedVAE)
+    stub_vae.device = torch.device("cpu")
+    stub_vae._pca = None
+    stub_vae._vae = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        vocab=vocab,
+        eval=lambda: None,
+        decode_inference=fake_decode_inference,
+    )
+    z_in = np.array([[1.0, 0.0], [-1.0, 0.0], [2.0, 0.0], [-0.5, 0.0], [0.0, 0.0]])
+    selfies_to_canonical.cache_clear()
+    fast_decoded = stub_vae.decode(z_in, batch_size=2)
+    ref_selfies = chembed_dec.decode_zs_to_selfies(
+        torch.as_tensor(z_in, dtype=torch.float32).unsqueeze(1),
+        stub_vae._vae,
+        batch_size=2,
+    )
+    ref_decoded = [selfies_to_canonical(s) for s in ref_selfies]
+    assert fast_decoded == ref_decoded == ["CCO", "CO", "CCO", "CO", "CCO"]
+    assert selfies_to_canonical.cache_info().hits >= 3

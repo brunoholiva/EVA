@@ -17,14 +17,16 @@ import signal
 import sys
 import threading
 import traceback
+import warnings
 from collections.abc import Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from eva.chemistry import canonicalize_smiles, load_training_active_fps
-from eva.oracle import Oracle, cap_novel_batch
+from eva.oracle import Oracle, configure_cuda_allocator
 from eva.tracking import CandidateStore, RunTracker
 
 
@@ -94,6 +96,19 @@ class OracleSession:
         self._finalized = False
         self._summary: dict[str, Any] | None = None
 
+    def __enter__(self) -> OracleSession:
+        """Enter context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close open tracker resources on exit."""
+        self.close()
+
     @property
     def store(self) -> CandidateStore:
         """Candidate store collecting hits for this session."""
@@ -109,25 +124,26 @@ class OracleSession:
         """Return ``True`` once ``oracle_calls`` reaches ``oracle_budget``."""
         return self._tracker.oracle_calls >= self.oracle_budget
 
+    def _cached_score(self, smi: Any) -> float:
+        """Look up cached score for *smi* after session finalization."""
+        if not isinstance(smi, str):
+            return 0.0
+        if smi in self.oracle.scores:
+            return float(self.oracle.scores[smi])
+        can = canonicalize_smiles(smi)
+        if can is not None and can in self.oracle.scores:
+            return float(self.oracle.scores[can])
+        return 0.0
+
     def score_smiles(self, raw_smiles: list[str]) -> dict[str, Any]:
         """Canonicalize, deduplicate, and score *raw_smiles* within ``oracle_budget``."""
         with self._lock:
-            if self.budget_exhausted:
-                scores = [
-                    (
-                        float(self.oracle.scores[can])
-                        if isinstance(smi, str)
-                        and (can := canonicalize_smiles(smi)) is not None
-                        and can in self.oracle.scores
-                        else 0.0
-                    )
-                    for smi in raw_smiles
-                ]
+            if self._finalized or self.budget_exhausted:
                 return {
-                    "scores": scores,
+                    "scores": [self._cached_score(smi) for smi in raw_smiles],
                     "oracle_calls": self._tracker.oracle_calls,
                     "oracle_budget": self.oracle_budget,
-                    "budget_exhausted": True,
+                    "budget_exhausted": self.budget_exhausted,
                 }
 
             canonical = [
@@ -135,32 +151,25 @@ class OracleSession:
                 for s in raw_smiles
             ]
             remaining = self.oracle_budget - self._tracker.oracle_calls
-            batch_for_oracle, scored_mask, hit_cap = cap_novel_batch(
-                canonical, self.oracle.seen, remaining
-            )
-            batch = self.oracle.score(batch_for_oracle)
+            capped = self.oracle.score_capped(canonical, remaining)
 
             prev_calls = self._tracker.oracle_calls
             out_scores = [0.0] * len(raw_smiles)
-            oracle_pos = 0
-            for idx, included in enumerate(scored_mask):
+            for idx, included in enumerate(capped.included_mask):
                 if not included:
                     continue
-                smi = batch.canonical[oracle_pos]
-                charged = bool(batch.oracle_mask[oracle_pos])
-                pa = float(batch.p_active[oracle_pos]) if charged else float("nan")
-                obj = float(batch.objectives[oracle_pos])
-                oracle_pos += 1
-
+                smi = capped.canonical[idx]
+                charged = bool(capped.oracle_mask[idx])
+                pa = float(capped.p_active[idx])
                 self._tracker.record_attempt(
                     smi,
                     charged=charged,
-                    p_active=pa,
+                    p_active=pa if charged else float("nan"),
                     walker_id=-1,
                     step=self.step,
                 )
-                if smi is not None:
-                    out_scores[idx] = pa if charged else (obj if obj >= 0.0 else 0.0)
+                if smi is not None and pa >= 0.0:
+                    out_scores[idx] = pa
 
             self._tracker.log_curve(self.step)
             self._tracker.update_progress(
@@ -174,7 +183,7 @@ class OracleSession:
             )
             self.step += 1
 
-            exhausted = self.budget_exhausted or hit_cap
+            exhausted = self.budget_exhausted
             if exhausted:
                 self._finalize_locked()
 
@@ -226,7 +235,7 @@ def _make_handler(session: OracleSession) -> type[BaseHTTPRequestHandler]:
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
@@ -252,13 +261,31 @@ def _make_handler(session: OracleSession) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length header"}
+                )
+                return
+            if length < 0:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "negative Content-Length"}
+                )
+                return
+
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {exc}"}
+                )
+                return
+
+            if not isinstance(body, dict):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"}
                 )
                 return
 
@@ -336,11 +363,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     """Run a standalone EVA oracle HTTP server until interrupted."""
     args = _parse_args(argv)
+    configure_cuda_allocator(args.device)
     print(f"Loading MiniMol + TabPFN oracle ({args.predictor_path}) on {args.device}")
     oracle = Oracle.from_pretrained(args.predictor_path, device=args.device)
-    train_fps = (
-        load_training_active_fps(args.train_csv) if args.train_csv.exists() else None
-    )
+    if args.train_csv.exists():
+        train_fps = load_training_active_fps(args.train_csv)
+    else:
+        warnings.warn(
+            f"Training data CSV not found at {args.train_csv}; "
+            "novel_circles metrics will be unfiltered.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        train_fps = None
     session = OracleSession(
         oracle,
         args.output_dir,

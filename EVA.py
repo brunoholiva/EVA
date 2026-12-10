@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from eva.chemistry import load_training_active_fps
 from eva.config import VALID_SOLVERS, Config
-from eva.oracle import Oracle
+from eva.oracle import Oracle, configure_cuda_allocator
 from eva.search import run_search
 from eva.solvers import build_solver
 from eva.tracking import print_summary
@@ -32,6 +33,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--solver", choices=VALID_SOLVERS, default=None)
     p.add_argument("--oracle-budget", type=int, default=None)
     p.add_argument("--run-name", type=str, default=None)
+    p.add_argument("--device", type=str, default=None, help="Override models.device")
     p.add_argument("--seeds", type=str, default=None, help="Comma-separated seeds")
     p.add_argument(
         "--save-all",
@@ -55,7 +57,12 @@ def main(argv: list[str] | None = None) -> None:
         run_cfg = replace(run_cfg, run_name=args.run_name)
     if args.save_all:
         run_cfg = replace(run_cfg, save_all=True)
-    cfg = replace(cfg, run=run_cfg)
+    models_cfg = (
+        replace(cfg.models, device=args.device)
+        if args.device is not None
+        else cfg.models
+    )
+    cfg = replace(cfg, models=models_cfg, run=run_cfg)
 
     seeds = (
         [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
@@ -63,6 +70,7 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
 
+    configure_cuda_allocator(cfg.models.device)
     print(f"Loading ChemBed VAE ({cfg.models.vae_repo}) on {cfg.models.device}")
     vae = ChemBedVAE(
         repo_id=cfg.models.vae_repo,
@@ -79,11 +87,17 @@ def main(argv: list[str] | None = None) -> None:
     train_csv = (
         Path(cfg.models.training_data_path) if cfg.models.training_data_path else None
     )
-    train_fps = (
-        load_training_active_fps(train_csv)
-        if train_csv is not None and train_csv.exists()
-        else None
-    )
+    if train_csv is not None and train_csv.exists():
+        train_fps = load_training_active_fps(train_csv)
+    else:
+        if train_csv is not None:
+            warnings.warn(
+                f"Training data CSV not found at {train_csv}; "
+                "novel_circles metrics will be unfiltered.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        train_fps = None
 
     root = Path(cfg.run.output_dir) / cfg.run.run_name
     targets = (
@@ -98,7 +112,13 @@ def main(argv: list[str] | None = None) -> None:
             continue
 
         seed_cfg = replace(cfg, run=replace(cfg.run, seed=seed))
-        solver = build_solver(seed_cfg.run.solver, vae.latent_dim, seed_cfg.cma, seed)
+        solver = build_solver(
+            seed_cfg.run.solver,
+            vae.latent_dim,
+            seed_cfg.cma,
+            seed,
+            latent_scales=vae.pca_scales,
+        )
         oracle = base_oracle.fresh_copy()
 
         summary, store = run_search(
@@ -109,10 +129,8 @@ def main(argv: list[str] | None = None) -> None:
             solver_name=seed_cfg.run.solver,
             seed=seed,
             oracle_budget=seed_cfg.run.oracle_budget,
+            cma_cfg=seed_cfg.cma,
             hit_threshold=seed_cfg.run.hit_threshold,
-            resample_duplicates=seed_cfg.cma.resample_duplicates,
-            screen_budget=seed_cfg.cma.screen_budget,
-            screen_min_dist=seed_cfg.cma.screen_min_dist,
             train_fps=train_fps,
             save_all=seed_cfg.run.save_all,
         )

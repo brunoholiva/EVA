@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 import pandas as pd
@@ -87,17 +88,35 @@ ATTEMPT_COLUMNS = [
 
 
 @dataclass
-class WalkerCounters:
+class _ActivityCounters:
+    """Shared ``P(active)`` threshold counters for global store and per-walker stats."""
+
+    best_p_active: float = 0.0
+    n_hits_05: int = 0
+    n_hits_06: int = 0
+    n_hits_08: int = 0
+
+    def record_score(self, p_active: float) -> None:
+        """Update running maximum and ``0.5 / 0.6 / 0.8`` hit buckets."""
+        pa = float(p_active)
+        if pa > self.best_p_active:
+            self.best_p_active = pa
+        if pa >= 0.5:
+            self.n_hits_05 += 1
+        if pa >= 0.6:
+            self.n_hits_06 += 1
+        if pa >= 0.8:
+            self.n_hits_08 += 1
+
+
+@dataclass
+class WalkerCounters(_ActivityCounters):
     """Per-walker evaluation counters accumulated during a search run."""
 
     attempts: int = 0
     oracle_calls: int = 0
     duplicate_attempts: int = 0
     invalid_attempts: int = 0
-    best_p_active: float = 0.0
-    n_hits_05: int = 0
-    n_hits_06: int = 0
-    n_hits_08: int = 0
     scaffolds_06: set[str] = field(default_factory=set)
 
 
@@ -113,18 +132,15 @@ class Candidate:
     oracle_call: int
 
 
-class CandidateStore:
+class CandidateStore(_ActivityCounters):
     """Accumulates unique hits and tracks generic Murcko scaffold diversity."""
 
     def __init__(self, hit_threshold: float = 0.5) -> None:
+        super().__init__()
         self.hit_threshold = hit_threshold
+        self._seen: set[str] = set()
         self._hits: dict[str, Candidate] = {}
         self.hits_06: list[tuple[str, float, int]] = []
-        self._seen_06: set[str] = set()
-        self.best_p_active: float = 0.0
-        self.n_hits_05: int = 0
-        self.n_hits_06: int = 0
-        self.n_hits_08: int = 0
         self._scaffolds_06: Counter[str] = Counter()
 
     def __len__(self) -> int:
@@ -152,14 +168,10 @@ class CandidateStore:
         oracle_call: int,
     ) -> str | None:
         """Record one first-seen valid oracle-scored molecule; return scaffold if computed."""
-        if smiles in self._hits or smiles in self._seen_06:
+        if smiles in self._seen:
             return None
-        if p_active > self.best_p_active:
-            self.best_p_active = float(p_active)
-        if p_active >= 0.5:
-            self.n_hits_05 += 1
-        if p_active >= 0.8:
-            self.n_hits_08 += 1
+        self._seen.add(smiles)
+        self.record_score(p_active)
 
         keep = p_active >= self.hit_threshold
         in_06 = p_active >= 0.6
@@ -168,9 +180,7 @@ class CandidateStore:
 
         scaff = generic_scaffold(smiles)
         if in_06:
-            self._seen_06.add(smiles)
             self.hits_06.append((smiles, float(p_active), int(oracle_call)))
-            self.n_hits_06 += 1
             self._scaffolds_06[scaff] += 1
         if keep:
             self._hits[smiles] = Candidate(
@@ -213,9 +223,8 @@ class CandidateStore:
 class RunTracker:
     """Unified attempt/curve/candidate/summary logger shared by EVA and external baselines.
 
-    Ensures EVA searches, ChEMBL random screening, and REINVENT 4 HTTP sessions
-    write identical ``candidates.csv``, ``curve.csv``, ``walkers.csv``,
-    ``summary.json``, and optional ``all_evaluations.csv`` schemas.
+    Supports context-manager usage (``with RunTracker(...) as tracker:``) so open
+    CSV streams and progress bars are guaranteed to close cleanly on interruption.
     """
 
     def __init__(
@@ -249,6 +258,7 @@ class RunTracker:
         self.dup_attempts = 0
         self.inv_attempts = 0
         self.screen_calls = 0
+        self.screen_waves = 0
         self.screen_seeds_queued = 0
         self._t0 = time.time()
 
@@ -273,6 +283,19 @@ class RunTracker:
             dynamic_ncols=True,
             disable=not show_progress,
         )
+
+    def __enter__(self) -> RunTracker:
+        """Enter context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close open streams and progress bar on exit."""
+        self.close()
 
     @property
     def validity(self) -> float:
@@ -335,16 +358,9 @@ class RunTracker:
             scaff = self.store.add(smiles, pa, walker_id, step, self.oracle_calls)
             if ws is not None:
                 ws.oracle_calls += 1
-                if pa > ws.best_p_active:
-                    ws.best_p_active = pa
-                if pa >= 0.5:
-                    ws.n_hits_05 += 1
-                if pa >= 0.6:
-                    ws.n_hits_06 += 1
-                    if scaff is not None:
-                        ws.scaffolds_06.add(scaff)
-                if pa >= 0.8:
-                    ws.n_hits_08 += 1
+                ws.record_score(pa)
+                if pa >= 0.6 and scaff is not None:
+                    ws.scaffolds_06.add(scaff)
 
     def log_curve(self, step: int, stats: SolverStats | None = None) -> None:
         """Append one per-step row to ``curve.csv`` and flush active CSV streams."""
@@ -485,6 +501,7 @@ class RunTracker:
             "axis_ratio_max": st.axis_ratio_max,
             "restarts": st.restarts,
             "screen_calls": self.screen_calls,
+            "screen_waves": self.screen_waves,
             "screen_seeds_queued": self.screen_seeds_queued,
             "stopped_on": stopped_on,
             "elapsed_s": time.time() - self._t0,
