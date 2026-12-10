@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import os
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,7 @@ from rdkit import Chem, DataStructs
 from rdkit.Chem import Descriptors, rdFingerprintGenerator
 from rdkit.Chem.Scaffolds.MurckoScaffold import GetScaffoldForMol, MakeScaffoldGeneric
 from rdkit.rdBase import DisableLog
+from tqdm import tqdm
 
 DisableLog("rdApp.*")
 
@@ -28,6 +32,11 @@ CIRCLE_SHUFFLE_TRIALS: int = 50
 CIRCLE_SHUFFLE_SEED: int = 42
 """Deterministic RNG seed for ``max_circles`` shuffle trials."""
 
+MAX_CHEMBL_SELFIES_TOKENS: int = 200
+"""Maximum SELFIES token count accepted when filtering unlabeled ChEMBL molecules."""
+
+_SMILES_COLUMNS = ("SMILES", "standardized_smiles")
+_TARGET_COLUMNS = ("target", "antimicrobial_activity")
 _MORGAN_GEN = None
 
 
@@ -48,11 +57,11 @@ def canonicalize_smiles(smiles: str) -> str | None:
         return None
     try:
         canonical = Chem.MolToSmiles(mol)
-        if not canonical or Chem.MolFromSmiles(canonical) is None:
-            return None
-        return canonical
     except Exception:
         return None
+    if not canonical or Chem.MolFromSmiles(canonical) is None:
+        return None
+    return canonical
 
 
 def generic_scaffold(smiles: str) -> str:
@@ -71,11 +80,30 @@ def generic_scaffold(smiles: str) -> str:
     if not scaffold or not scaffold.GetRingInfo().NumRings():
         return "acyclic"
     generic = Chem.MolToSmiles(scaffold)
-    try:
+    with suppress(Exception):
         generic = Chem.MolToSmiles(MakeScaffoldGeneric(scaffold))
-    except Exception:
-        pass
     return generic
+
+
+def _resolve_csv_column(
+    df: pd.DataFrame, candidates: tuple[str, ...], label: str, csv_path: str | Path
+) -> str:
+    """Return the first column from *candidates* present in *df*, or raise ``ValueError``."""
+    col = next((c for c in candidates if c in df.columns), None)
+    if col is None:
+        raise ValueError(
+            f"No {label} column in {csv_path}; expected one of {candidates}"
+        )
+    return col
+
+
+def read_activity_csv(csv_path: str | Path) -> tuple[list[str], np.ndarray]:
+    """Load non-null SMILES strings and binary activity labels from *csv_path*."""
+    df = pd.read_csv(csv_path)
+    smi_col = _resolve_csv_column(df, _SMILES_COLUMNS, "SMILES", csv_path)
+    tgt_col = _resolve_csv_column(df, _TARGET_COLUMNS, "target", csv_path)
+    clean = df[[smi_col, tgt_col]].dropna()
+    return clean[smi_col].tolist(), clean[tgt_col].to_numpy()
 
 
 def load_training_active_fps(train_csv: str | Path) -> list[Any]:
@@ -83,15 +111,12 @@ def load_training_active_fps(train_csv: str | Path) -> list[Any]:
 
     Used strictly for post-run novelty evaluation (never during search).
     """
-    df = pd.read_csv(train_csv)
-    smi_col = "SMILES" if "SMILES" in df.columns else "standardized_smiles"
-    tgt_col = "target" if "target" in df.columns else "antimicrobial_activity"
-    actives = df[df[tgt_col] == 1][smi_col].dropna().tolist()
+    smiles, targets = read_activity_csv(train_csv)
     gen = morgan_generator()
     return [
         gen.GetFingerprint(mol)
-        for s in actives
-        if (mol := Chem.MolFromSmiles(s)) is not None
+        for s, t in zip(smiles, targets, strict=True)
+        if t == 1 and (mol := Chem.MolFromSmiles(s)) is not None
     ]
 
 
@@ -135,16 +160,16 @@ def greedy_circle_indices(
     return chosen
 
 
-def max_circles(
+def best_circle_indices(
     fps: Sequence[Any],
     distance_threshold: float = CIRCLE_DISTANCE_THRESHOLD,
     n_shuffle_trials: int = CIRCLE_SHUFFLE_TRIALS,
     shuffle_seed: int = CIRCLE_SHUFFLE_SEED,
-) -> int:
-    """Approximate maximum packing ``#Circles(t)`` over input order + random shuffles."""
+) -> list[int]:
+    """Return circle-center indices achieving the largest packing over input + shuffles."""
     if not fps:
-        return 0
-    best = len(greedy_circle_indices(fps, distance_threshold=distance_threshold))
+        return []
+    best = greedy_circle_indices(fps, distance_threshold=distance_threshold)
     if len(fps) <= 1 or n_shuffle_trials <= 0:
         return best
 
@@ -155,13 +180,32 @@ def max_circles(
     for _ in range(n_shuffle_trials):
         perm = rng.permutation(n_items).tolist()
         centers: list[Any] = []
+        trial_idx: list[int] = []
         for idx in perm:
             fp = fps[idx]
             if not centers or max(bulk_sim(fp, centers)) < max_sim:
                 centers.append(fp)
-        if len(centers) > best:
-            best = len(centers)
+                trial_idx.append(idx)
+        if len(trial_idx) > len(best):
+            best = sorted(trial_idx)
     return best
+
+
+def max_circles(
+    fps: Sequence[Any],
+    distance_threshold: float = CIRCLE_DISTANCE_THRESHOLD,
+    n_shuffle_trials: int = CIRCLE_SHUFFLE_TRIALS,
+    shuffle_seed: int = CIRCLE_SHUFFLE_SEED,
+) -> int:
+    """Approximate maximum packing ``#Circles(t)`` over input order + random shuffles."""
+    return len(
+        best_circle_indices(
+            fps,
+            distance_threshold=distance_threshold,
+            n_shuffle_trials=n_shuffle_trials,
+            shuffle_seed=shuffle_seed,
+        )
+    )
 
 
 def circle_metrics(
@@ -257,10 +301,10 @@ def circle_metrics(
     )
 
 
-def load_forbidden_smiles(oracle_csv: Path) -> set[str]:
+def load_forbidden_smiles(oracle_csv: str | Path) -> set[str]:
     """Return raw and RDKit-canonicalized SMILES from the oracle training CSV."""
     df = pd.read_csv(oracle_csv)
-    smi_col = "SMILES" if "SMILES" in df.columns else "standardized_smiles"
+    smi_col = _resolve_csv_column(df, _SMILES_COLUMNS, "SMILES", oracle_csv)
     forbidden: set[str] = set()
     for s in df[smi_col].dropna().tolist():
         forbidden.add(s)
@@ -270,6 +314,20 @@ def load_forbidden_smiles(oracle_csv: Path) -> set[str]:
     return forbidden
 
 
+def run_with_hf_offline_fallback[T](loader: Callable[[], T]) -> T:
+    """Invoke *loader*, retrying in ``HF_HUB_OFFLINE=1`` mode if Hub access fails."""
+    try:
+        return loader()
+    except Exception:
+        if os.environ.get("HF_HUB_OFFLINE") == "1":
+            raise
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        import huggingface_hub.constants
+
+        huggingface_hub.constants.HF_HUB_OFFLINE = True
+        return loader()
+
+
 def load_guacamol_smiles(
     repo_id: str = "katielink/GuacaMol",
     filename: str = "guacamol_v1_train.smiles",
@@ -277,8 +335,145 @@ def load_guacamol_smiles(
     """Download (or load cached) GuacaMol ChEMBL 24 training SMILES from HF Hub."""
     from huggingface_hub import hf_hub_download
 
-    smiles_path = hf_hub_download(
-        repo_id=repo_id, filename=filename, repo_type="dataset"
+    smiles_path = run_with_hf_offline_fallback(
+        lambda: hf_hub_download(repo_id=repo_id, filename=filename, repo_type="dataset")
     )
-    with open(smiles_path) as f:
+    with Path(smiles_path).open() as f:
         return [line.strip() for line in f if line.strip()]
+
+
+def _clean_chembl_one(
+    raw_smi: str,
+    vocab_set: set[str],
+    forbidden: set[str],
+    max_tokens: int,
+) -> tuple[int, str, str]:
+    """Classify and standardize one ChEMBL SMILES (``0=ok``, ``1=overlap``, ``2=skip``)."""
+    import selfies as sf
+    from chembed import mol_utils
+
+    if raw_smi in forbidden:
+        return 1, "", ""
+    try:
+        std_smi = mol_utils.standardize_smiles(raw_smi)
+        if not std_smi:
+            return 2, "", ""
+        can_smi = canonicalize_smiles(std_smi)
+        if not can_smi:
+            return 2, "", ""
+        if can_smi in forbidden:
+            return 1, "", ""
+        s = sf.encoder(can_smi)
+        if (
+            not s
+            or s.count("[") > max_tokens
+            or not all(tok in vocab_set for tok in sf.split_selfies(s))
+        ):
+            return 2, "", ""
+    except Exception:
+        return 2, "", ""
+    return 0, can_smi, s
+
+
+_WORKER_STATE: tuple[set[str], set[str], int] | None = None
+
+
+def _init_clean_chembl_worker(
+    vocab_set: set[str], forbidden: set[str], max_tokens: int
+) -> None:
+    """Initialize read-only vocabulary and exclusion sets once per worker process."""
+    global _WORKER_STATE
+    _WORKER_STATE = (vocab_set, forbidden, max_tokens)
+
+
+def _clean_chembl_chunk(raw_chunk: list[str]) -> list[tuple[int, str, str]]:
+    """Standardize and SELFIES-validate a chunk of raw ChEMBL SMILES in a subprocess."""
+    assert _WORKER_STATE is not None
+    vocab_set, forbidden, max_tokens = _WORKER_STATE
+    return [
+        _clean_chembl_one(raw_smi, vocab_set, forbidden, max_tokens)
+        for raw_smi in raw_chunk
+    ]
+
+
+def select_clean_chembl(
+    chembl_lines: Sequence[str],
+    vocab_set: set[str],
+    forbidden: set[str],
+    *,
+    n_samples: int | None,
+    seed: int,
+    max_tokens: int = MAX_CHEMBL_SELFIES_TOKENS,
+    n_workers: int = 1,
+    desc: str = "Filtering ChEMBL",
+) -> tuple[list[str], list[str], int, int]:
+    """Select *n_samples* (or all when ``<= 0`` / ``None``) clean non-overlapping molecules.
+
+    Returns ``(clean_smiles, clean_selfies, n_overlap, n_skipped)``.
+    """
+    target = (
+        len(chembl_lines)
+        if n_samples is None or n_samples <= 0
+        else min(int(n_samples), len(chembl_lines))
+    )
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(chembl_lines))
+
+    clean_smiles: list[str] = []
+    clean_selfies: list[str] = []
+    seen_canonical: set[str] = set()
+    n_overlap = 0
+    n_skipped = 0
+
+    with tqdm(total=target, desc=desc, unit="mol") as pbar:
+        if n_workers <= 1 or len(chembl_lines) < 4096:
+            for idx in perm:
+                if len(clean_smiles) >= target:
+                    break
+                status, can_smi, s = _clean_chembl_one(
+                    chembl_lines[int(idx)], vocab_set, forbidden, max_tokens
+                )
+                if status == 1:
+                    n_overlap += 1
+                    continue
+                if status == 2:
+                    n_skipped += 1
+                    continue
+                if can_smi in seen_canonical:
+                    continue
+                seen_canonical.add(can_smi)
+                clean_smiles.append(can_smi)
+                clean_selfies.append(s)
+                pbar.update(1)
+        else:
+            chunk_size = 8192
+            ordered_raw = [chembl_lines[int(i)] for i in perm]
+            chunks = [
+                ordered_raw[s : s + chunk_size]
+                for s in range(0, len(ordered_raw), chunk_size)
+            ]
+            with ProcessPoolExecutor(
+                max_workers=int(n_workers),
+                initializer=_init_clean_chembl_worker,
+                initargs=(vocab_set, forbidden, max_tokens),
+            ) as pool:
+                for res_chunk in pool.map(_clean_chembl_chunk, chunks):
+                    for status, can_smi, s in res_chunk:
+                        if status == 1:
+                            n_overlap += 1
+                            continue
+                        if status == 2:
+                            n_skipped += 1
+                            continue
+                        if can_smi in seen_canonical:
+                            continue
+                        seen_canonical.add(can_smi)
+                        clean_smiles.append(can_smi)
+                        clean_selfies.append(s)
+                        pbar.update(1)
+                        if len(clean_smiles) >= target:
+                            break
+                    if len(clean_smiles) >= target:
+                        break
+
+    return clean_smiles, clean_selfies, n_overlap, n_skipped
